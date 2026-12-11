@@ -199,6 +199,11 @@ cmd_setup() {
   fi
 
   echo
+  warn "One manual step: recent macOS rejects connections ('Screen Sharing is not permitted') until"
+  warn "Screen Sharing is switched off and on once in System Settings > General > Sharing."
+  warn "Opening that pane now; toggle Screen Sharing off, then on, with $USER allowed."
+  open "x-apple.systempreferences:com.apple.Sharing-Settings.extension" 2>/dev/null || true
+
   info "Nothing is exposed beyond the Tailscale tunnel and your Mac login."
   info "On a laptop, keep it plugged in with the lid open, or use clamshell mode with a display."
   info "After a reboot with FileVault on, unlock the Mac locally once before connecting."
