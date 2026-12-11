@@ -147,6 +147,7 @@ dot-files/
 │   └── .config/raycast/scripts/
 ├── tools/              # Standalone tools
 │   ├── tms             # Tmux session manager
+│   ├── remote-desktop  # Screen Sharing over Tailscale between Macs
 │   └── jump-display.swift # Multi-monitor cursor teleport utility
 ├── tmux-sessions/      # Machine-specific tmux layouts
 │   ├── home/
@@ -240,6 +241,17 @@ Routes URLs to specific browsers and profiles (e.g. Work vs Personal) based on c
 link-router "https://gitlab.company.com/project"   # Routes to Chrome Work profile
 link-router "https://youtube.com/watch?v=..."       # Routes to Arc personal browser
 link-router config                                 # View/edit rules in editor
+```
+
+### remote-desktop - Mac-to-Mac Remote Control over Tailscale
+
+Sets up macOS Screen Sharing on each Mac and connects through your [Tailscale](https://tailscale.com) tunnel: no relay, no session limits, no extra account. Run `setup` once on every Mac (needs `sudo`, `jq`, and Tailscale signed in), then connect from either side:
+
+```bash
+remote-desktop setup         # Enable Screen Sharing for your user, keep the Mac awake on AC power
+remote-desktop status        # Tailscale, Screen Sharing and sleep state, plus other Macs on the tailnet
+remote-desktop connect       # Open Screen Sharing to the only online Mac (or: connect <tailscale-name>)
+remote-desktop undo          # Turn Screen Sharing off and restore the previous sleep setting
 ```
 
 ### Raycast Script Commands

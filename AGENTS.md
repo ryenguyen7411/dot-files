@@ -82,6 +82,7 @@ Project-specific documentation and tooling config belong in **each application r
 - `tms`: Tmux session manager for project-based workflows (installed to `~/.local/bin/tms`)
 - `tmux-ssh-passthrough`: Fills the `ssh_pending` key table so a single backtick goes to a nested tmux in ssh panes
   and a double backtick reaches the local tmux; called from `.tmux.conf.local` (installed to `~/.local/bin/tmux-ssh-passthrough`)
+- `remote-desktop`: Sets up macOS Screen Sharing over Tailscale (`setup`, `status`, `list`, `connect`, `undo`); run `setup` on each Mac, then `connect` from the other (installed to `~/.local/bin/remote-desktop`)
 - `jump-display`: Teleports mouse cursor across connected monitors dynamically or via env overrides (installed to `~/.local/bin/jump-display`)
 - `link-router`: Cross-browser and multi-profile smart URL router based on domain rules (installed to `~/.local/bin/link-router`)
 

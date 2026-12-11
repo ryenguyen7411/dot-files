@@ -8,11 +8,11 @@ BACKUP_DIR := $(HOME)/.dotfiles-backup
 
 # Standalone tools linked into ~/.local/bin
 SWIFT_TOOLS := jump-display link-router
-SCRIPT_TOOLS := tms tmux-ssh-passthrough
+SCRIPT_TOOLS := tms tmux-ssh-passthrough remote-desktop
 SWIFT_BINS := $(addprefix tools/,$(SWIFT_TOOLS))
 
 # Bash scripts checked by `make lint` (zsh files are syntax-checked with zsh -n)
-SHELL_SCRIPTS := tools/tms tools/tmux-ssh-passthrough tools/install-ubuntu-server.sh \
+SHELL_SCRIPTS := tools/tms tools/tmux-ssh-passthrough tools/remote-desktop tools/install-ubuntu-server.sh \
 	$(wildcard raycast/.config/raycast/scripts/*.sh)
 ZSH_FILES := shell/.zshrc shell/.zprofile $(wildcard shell/.config/zsh/*.zsh) \
 	shell/.config/zsh/claude-popup shell/.config/zsh/opencode-popup

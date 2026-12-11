@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+#
+# remote-desktop - Mac-to-Mac remote control over Tailscale using macOS Screen Sharing
+# - setup:   enable Screen Sharing for your user and stop the Mac sleeping on AC power (needs sudo)
+# - status:  show Tailscale, Screen Sharing and sleep state, plus the other Macs on your tailnet
+# - list:    list the other Macs on your tailnet
+# - connect: open Screen Sharing to another Mac (by Tailscale name, or the only online one)
+# - undo:    turn Screen Sharing off again and restore the previous AC sleep setting
+# No relay or third-party service: traffic goes over the Tailscale tunnel, and Screen Sharing
+# still asks for the Mac's user name and password.
+# Theme: Tokyo Night
+#
+
+set -eo pipefail
+
+C_RESET='\033[0m'
+C_BOLD='\033[1m'
+C_GREEN='\033[38;2;158;206;106m'
+C_YELLOW='\033[38;2;224;175;104m'
+C_RED='\033[38;2;247;118;142m'
+C_COMMENT='\033[38;2;86;95;137m'
+
+SCREEN_SHARING_SERVICE="system/com.apple.screensharing"
+SCREEN_SHARING_PLIST="/System/Library/LaunchDaemons/com.apple.screensharing.plist"
+ACCESS_GROUP="com.apple.access_screensharing"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/remote-desktop"
+SLEEP_STATE_FILE="$STATE_DIR/previous-ac-sleep"
+
+ok() { printf "${C_GREEN}✓${C_RESET} %s\n" "$*"; }
+warn() { printf "${C_YELLOW}⚠${C_RESET} %s\n" "$*"; }
+info() { printf "${C_COMMENT}%s${C_RESET}\n" "$*"; }
+die() {
+  printf "${C_RED}✗${C_RESET} %s\n" "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: remote-desktop <command> [args]
+
+Commands:
+  setup            Enable Screen Sharing for your user and keep the Mac awake on AC power (sudo)
+  status           Show Tailscale, Screen Sharing and sleep state
+  list             List the other Macs on your tailnet
+  connect [name]   Open Screen Sharing to a Mac on your tailnet (name optional if only one is online)
+  undo             Disable Screen Sharing and restore the previous AC sleep setting (sudo)
+
+Run `setup` on both Macs, then `connect` from either one.
+EOF
+}
+
+find_tailscale() {
+  if command -v tailscale >/dev/null 2>&1; then
+    command -v tailscale
+  elif [[ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]]; then
+    echo /Applications/Tailscale.app/Contents/MacOS/Tailscale
+  else
+    die "Tailscale not found. Install it (brew install --cask tailscale) and sign in."
+  fi
+}
+
+require_macos() {
+  [[ "$(uname -s)" == "Darwin" ]] || die "macOS only"
+}
+
+require_jq() {
+  command -v jq >/dev/null 2>&1 || die "jq not found. Run: brew install jq"
+}
+
+# Prints the Tailscale backend state (Running, NeedsLogin, Stopped, ...)
+tailscale_state() {
+  "$(find_tailscale)" status --json 2>/dev/null | jq -r '.BackendState // "Unknown"'
+}
+
+require_tailscale_running() {
+  local state
+  state="$(tailscale_state)"
+  [[ "$state" == "Running" ]] || die "Tailscale is $state. Open Tailscale, sign in and connect first."
+}
+
+# One line per other macOS device: dns-name<TAB>host-name<TAB>ip<TAB>online
+mac_peers() {
+  "$(find_tailscale)" status --json | jq -r '
+    (.Peer // {})[]
+    | select(.OS == "macOS")
+    | [(.DNSName | split(".")[0]), .HostName, (.TailscaleIPs[0] // ""), (.Online | tostring)]
+    | @tsv'
+}
+
+screen_sharing_listening() {
+  nc -z -w 2 127.0.0.1 5900 >/dev/null 2>&1
+}
+
+# Sleep minutes configured for AC power (0 = never)
+ac_sleep_minutes() {
+  pmset -g custom | awk '
+    /^AC Power:/ { ac = 1; next }
+    /^Battery Power:/ { ac = 0 }
+    ac && $1 == "sleep" { print $2; exit }'
+}
+
+cmd_list() {
+  require_macos
+  require_jq
+  require_tailscale_running
+  local found=false dns host ip online
+  while IFS=$'\t' read -r dns host ip online; do
+    found=true
+    if [[ "$online" == "true" ]]; then
+      printf "  ${C_GREEN}●${C_RESET} %-24s %-16s %s\n" "$dns" "$ip" "$host"
+    else
+      printf "  ${C_COMMENT}○ %-24s %-16s %s (offline)${C_RESET}\n" "$dns" "$ip" "$host"
+    fi
+  done < <(mac_peers)
+  [[ "$found" == true ]] || info "No other Macs on this tailnet. Install Tailscale on the other Mac with the same account."
+}
+
+cmd_status() {
+  require_macos
+  require_jq
+  printf "${C_BOLD}Tailscale${C_RESET}\n"
+  local state
+  state="$(tailscale_state)"
+  if [[ "$state" == "Running" ]]; then
+    ok "connected as $("$(find_tailscale)" status --json | jq -r '.Self.DNSName | split(".")[0]')"
+  else
+    warn "state: $state"
+  fi
+
+  printf "\n${C_BOLD}Screen Sharing${C_RESET}\n"
+  if screen_sharing_listening; then
+    ok "listening on port 5900"
+  else
+    warn "not enabled (run: remote-desktop setup)"
+  fi
+  if dseditgroup -o checkmember -m "$USER" "$ACCESS_GROUP" >/dev/null 2>&1; then
+    ok "$USER is allowed to connect"
+  else
+    warn "$USER is not in the $ACCESS_GROUP group"
+  fi
+
+  printf "\n${C_BOLD}Sleep (AC power)${C_RESET}\n"
+  local sleep_minutes
+  sleep_minutes="$(ac_sleep_minutes)"
+  if [[ "$sleep_minutes" == "0" ]]; then
+    ok "system sleep: never"
+  else
+    warn "system sleep after ${sleep_minutes:-?} min: a sleeping Mac cannot be reached"
+  fi
+  if [[ "$(pmset -g batt | head -1)" == *"Battery Power"* ]]; then
+    info "on battery now: the AC-only sleep setting does not apply"
+  fi
+
+  printf "\n${C_BOLD}Other Macs on your tailnet${C_RESET}\n"
+  cmd_list
+}
+
+cmd_setup() {
+  require_macos
+  require_jq
+  require_tailscale_running
+
+  info "Screen Sharing and sleep settings need administrator rights."
+  sudo -v
+
+  # Only the listed users may connect: create the access group if it is missing, then add this user
+  if ! dseditgroup -o read "$ACCESS_GROUP" >/dev/null 2>&1; then
+    sudo dseditgroup -o create -q "$ACCESS_GROUP"
+  fi
+  if ! dseditgroup -o checkmember -m "$USER" "$ACCESS_GROUP" >/dev/null 2>&1; then
+    sudo dseditgroup -o edit -a "$USER" -t user "$ACCESS_GROUP"
+  fi
+  ok "$USER is allowed to use Screen Sharing"
+
+  sudo launchctl enable "$SCREEN_SHARING_SERVICE"
+  # bootstrap fails when the service is already loaded, which is fine
+  sudo launchctl bootstrap system "$SCREEN_SHARING_PLIST" 2>/dev/null || true
+  local waited=0
+  while [[ "$waited" -lt 5 ]] && ! screen_sharing_listening; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if screen_sharing_listening; then
+    ok "Screen Sharing is on (port 5900)"
+  else
+    warn "port 5900 is not answering. Turn it on by hand: System Settings > General > Sharing > Screen Sharing"
+  fi
+
+  local sleep_minutes
+  sleep_minutes="$(ac_sleep_minutes)"
+  if [[ "$sleep_minutes" != "0" && -n "$sleep_minutes" ]]; then
+    mkdir -p "$STATE_DIR"
+    # Keep the first saved value so repeated setups do not overwrite the original
+    [[ -f "$SLEEP_STATE_FILE" ]] || echo "$sleep_minutes" >"$SLEEP_STATE_FILE"
+    sudo pmset -c sleep 0
+    ok "system sleep on AC power: ${sleep_minutes} min -> never (display can still sleep)"
+  else
+    ok "system sleep on AC power is already never"
+  fi
+
+  echo
+  info "Nothing is exposed beyond the Tailscale tunnel and your Mac login."
+  info "On a laptop, keep it plugged in with the lid open, or use clamshell mode with a display."
+  info "After a reboot with FileVault on, unlock the Mac locally once before connecting."
+  info "Connect from the other Mac with: remote-desktop connect"
+}
+
+cmd_connect() {
+  require_macos
+  require_jq
+  require_tailscale_running
+
+  local wanted="${1:-}" dns host ip online
+  local match_ip="" match_name="" match_online="" online_count=0
+  local wanted_lower
+  wanted_lower="$(printf '%s' "$wanted" | tr '[:upper:]' '[:lower:]')"
+
+  while IFS=$'\t' read -r dns host ip online; do
+    if [[ -n "$wanted" ]]; then
+      if [[ "$wanted_lower" == "$(printf '%s' "$dns" | tr '[:upper:]' '[:lower:]')" ||
+        "$wanted_lower" == "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" ]]; then
+        match_ip="$ip" match_name="$dns" match_online="$online"
+      fi
+    elif [[ "$online" == "true" ]]; then
+      online_count=$((online_count + 1))
+      match_ip="$ip" match_name="$dns" match_online="$online"
+    fi
+  done < <(mac_peers)
+
+  if [[ -z "$wanted" && "$online_count" -gt 1 ]]; then
+    warn "More than one Mac is online. Pick one:"
+    cmd_list
+    exit 1
+  fi
+  if [[ -z "$match_ip" ]]; then
+    if [[ -n "$wanted" ]]; then
+      die "No Mac named '$wanted' on your tailnet (see: remote-desktop list)"
+    fi
+    die "No other Mac is online on your tailnet (see: remote-desktop list)"
+  fi
+  [[ "$match_online" == "true" ]] || warn "$match_name is offline; the connection will probably time out."
+
+  ok "Opening Screen Sharing to $match_name ($match_ip)"
+  open "vnc://$match_ip"
+}
+
+cmd_undo() {
+  require_macos
+  info "Screen Sharing and sleep settings need administrator rights."
+  sudo -v
+
+  sudo launchctl bootout "$SCREEN_SHARING_SERVICE" 2>/dev/null || true
+  sudo launchctl disable "$SCREEN_SHARING_SERVICE"
+  ok "Screen Sharing is off"
+
+  if dseditgroup -o checkmember -m "$USER" "$ACCESS_GROUP" >/dev/null 2>&1; then
+    sudo dseditgroup -o edit -d "$USER" -t user "$ACCESS_GROUP"
+    ok "$USER removed from the $ACCESS_GROUP group"
+  fi
+
+  if [[ -f "$SLEEP_STATE_FILE" ]]; then
+    local previous
+    previous="$(cat "$SLEEP_STATE_FILE")"
+    sudo pmset -c sleep "$previous"
+    rm -f "$SLEEP_STATE_FILE"
+    ok "system sleep on AC power restored to ${previous} min"
+  else
+    info "No saved sleep setting to restore"
+  fi
+}
+
+case "${1:-}" in
+  setup) cmd_setup ;;
+  status) cmd_status ;;
+  list) cmd_list ;;
+  connect)
+    shift
+    cmd_connect "$@"
+    ;;
+  undo) cmd_undo ;;
+  "" | -h | --help | help) usage ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac
