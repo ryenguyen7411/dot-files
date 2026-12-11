@@ -3,7 +3,7 @@
 
 STOW := stow
 STOW_FLAGS := -v --target=$(HOME)
-PACKAGES := shell nvim kitty tmux git starship bat raycast
+PACKAGES := shell nvim kitty tmux git starship bat raycast vorssaint
 BACKUP_DIR := $(HOME)/.dotfiles-backup
 
 # Standalone tools linked into ~/.local/bin
@@ -19,7 +19,7 @@ ZSH_FILES := shell/.zshrc shell/.zprofile $(wildcard shell/.config/zsh/*.zsh) \
 
 .PHONY: all help check dry-run backup
 .PHONY: install install-force install-shell install-nvim install-kitty install-tmux install-git install-starship
-.PHONY: install-bat install-raycast install-ssh install-tools install-search install-ubuntu-server
+.PHONY: install-vorssaint uninstall-vorssaint install-bat install-raycast install-ssh install-tools install-search install-ubuntu-server
 .PHONY: install-jump-desktop-service uninstall-jump-desktop-service install-zinit install-difftastic
 .PHONY: uninstall uninstall-shell uninstall-nvim uninstall-kitty uninstall-tmux uninstall-git uninstall-starship
 .PHONY: uninstall-bat uninstall-ssh uninstall-raycast uninstall-search restow update lint lint-fix brew-install brew-dump brew-check
@@ -63,7 +63,7 @@ backup:
 # Installation
 #------------------------------------------------------------------------------
 
-install: check install-shell install-nvim install-kitty install-tmux install-git install-starship install-tools install-jump-desktop-service install-raycast install-bat install-search install-ssh
+install: check install-shell install-nvim install-kitty install-tmux install-git install-starship install-tools install-jump-desktop-service install-raycast install-vorssaint install-bat install-search install-ssh
 	@echo ""
 	@echo "✓ All packages installed"
 	@echo ""
@@ -144,6 +144,12 @@ install-git:
 install-starship:
 	@echo "Installing starship config..."
 	$(STOW) $(STOW_FLAGS) starship
+
+install-vorssaint:
+	@echo "Installing vorssaint settings..."
+	@mkdir -p $(HOME)/.config/vorssaint
+	$(call move_aside,.config/vorssaint/settings.plist)
+	$(STOW) $(STOW_FLAGS) vorssaint
 
 install-bat:
 	@echo "Installing bat config..."
@@ -266,9 +272,12 @@ install-difftastic:
 # Uninstallation
 #------------------------------------------------------------------------------
 
-uninstall: uninstall-jump-desktop-service uninstall-shell uninstall-nvim uninstall-kitty uninstall-tmux uninstall-git uninstall-starship uninstall-bat uninstall-ssh uninstall-raycast uninstall-search
+uninstall: uninstall-jump-desktop-service uninstall-shell uninstall-nvim uninstall-kitty uninstall-tmux uninstall-git uninstall-starship uninstall-bat uninstall-ssh uninstall-raycast uninstall-vorssaint uninstall-search
 	@for tool in $(SWIFT_TOOLS) $(SCRIPT_TOOLS); do rm -f $(HOME)/.local/bin/$$tool; done
 	@echo "✓ All packages uninstalled"
+
+uninstall-vorssaint:
+	$(STOW) $(STOW_FLAGS) -D vorssaint || true
 
 uninstall-raycast:
 	@echo "Uninstalling Raycast scripts..."
