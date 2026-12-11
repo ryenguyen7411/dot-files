@@ -13,6 +13,9 @@
 
 set -euo pipefail
 
+# The tmux server may have been started with a minimal PATH (before the shell profile ran).
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+
 keys=()
 for c in {a..z} {A..Z} {0..9}; do keys+=("$c"); done
 for c in '!' '@' '#' '$' '%' '^' '&' '*' '(' ')' '-' '_' '=' '+' '[' ']' '{' '}' '|' '\' \

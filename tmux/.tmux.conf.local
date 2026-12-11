@@ -406,10 +406,10 @@ unbind C-b
 # The real `prefix` option can't be used: tmux checks it before every other key table, so it
 # would swallow the first backtick in ssh panes. tools/tmux-ssh-passthrough fills `ssh_pending`;
 # without it (e.g. on a server with only this file), fall back to the plain backtick prefix.
-if-shell 'command -v tmux-ssh-passthrough >/dev/null 2>&1' {
+if-shell 'test -x "$HOME/.local/bin/tmux-ssh-passthrough"' {
   set -g prefix None
   set -g prefix2 None
-  run-shell 'tmux-ssh-passthrough'
+  run-shell '"$HOME/.local/bin/tmux-ssh-passthrough"'
   bind -n ` if -F '#{m/r:^(ssh|mosh-client)$,#{pane_current_command}}' \
     'switch-client -T ssh_pending' 'switch-client -T prefix'
   bind -T prefix ` send-keys `
