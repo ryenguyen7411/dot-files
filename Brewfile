@@ -45,8 +45,7 @@ brew "kubernetes-cli"      # kubectl
 brew "helm"
 brew "kubeseal"
 
-# Images / docs (shottr scripts, snacks.image in Neovim)
-brew "pngpaste"            # Clipboard image -> file (shottr-upload / shottr-optimize)
+# Images / docs (snacks.image in Neovim)
 brew "imagemagick"         # snacks.image conversions
 brew "mermaid-cli"         # snacks.image mermaid diagrams
 

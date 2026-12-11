@@ -78,9 +78,6 @@ Thumbs.db
 # Build Artifacts
 # -----------------------------------------------------------------------------
 
-tools/imgcopy
 tools/jump-display
-tools/jump-desktop
-tools/clean-url
 tools/link-router
 

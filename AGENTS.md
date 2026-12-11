@@ -82,12 +82,7 @@ Project-specific documentation and tooling config belong in **each application r
 - `tms`: Tmux session manager for project-based workflows (installed to `~/.local/bin/tms`)
 - `tmux-ssh-passthrough`: Fills the `ssh_pending` key table so a single backtick goes to a nested tmux in ssh panes
   and a double backtick reaches the local tmux; called from `.tmux.conf.local` (installed to `~/.local/bin/tmux-ssh-passthrough`)
-- `shottr-optimize`: Optimizes screenshot/clipboard image or image file with ImageOptim and copies optimized image back to clipboard (installed to `~/.local/bin/shottr-optimize`)
-- `shottr-upload`: Uploads screenshot from clipboard or any file/directory to File.kiwi (auto-optimizes images with ImageOptim) and copies download link to clipboard (installed to `~/.local/bin/shottr-upload`)
-- `imgcopy`: Native macOS clipboard image copy utility (installed to `~/.local/bin/imgcopy`)
 - `jump-display`: Teleports mouse cursor across connected monitors dynamically or via env overrides (installed to `~/.local/bin/jump-display`)
-- `jump-desktop`: Switches macOS virtual desktops (Spaces) with instant window autofocus, or runs as a background watcher (installed to `~/.local/bin/jump-desktop`)
-- `clean-url`: Strips tracking query parameters (UTM, fbclid, gclid, si, etc.) from URLs and clipboard (installed to `~/.local/bin/clean-url`)
 - `link-router`: Cross-browser and multi-profile smart URL router based on domain rules (installed to `~/.local/bin/link-router`)
 
 ### Raycast Script Commands
@@ -96,9 +91,6 @@ Stored in `raycast/.config/raycast/scripts/` and installed to `~/.config/raycast
 - `jump-display-1.sh`: Teleport mouse cursor to display 1 and focus the top window.
 - `jump-display-2.sh`: Teleport mouse cursor to display 2 and focus the top window.
 - `jump-display-3.sh`: Teleport mouse cursor to display 3 and focus the top window.
-- `shottr-optimize.sh`: Optimize clipboard image or screenshot with ImageOptim.
-- `shottr-upload.sh`: Optimize clipboard image and upload to File.kiwi.
-- `clean-clipboard-url.sh`: Strip trackers from clipboard URL on-demand.
 - `smart-open-url.sh`: Open URL in clipboard with matched browser and profile.
 
 Scripts source `_env.sh` to set `HOME` and `PATH` (Raycast runs non-login shells where `HOME` is often unset).

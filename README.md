@@ -147,14 +147,13 @@ dot-files/
 │   └── .config/raycast/scripts/
 ├── tools/              # Standalone tools
 │   ├── tms             # Tmux session manager
-│   ├── jump-display.swift # Multi-monitor cursor teleport utility
-│   └── imgcopy.swift   # Clipboard image utility
+│   └── jump-display.swift # Multi-monitor cursor teleport utility
 ├── tmux-sessions/      # Machine-specific tmux layouts
 │   ├── home/
 │   ├── work/
 │   └── default/
 ├── ssh/                # SSH config template (config.local is untracked)
-├── launchd/            # LaunchAgent for the jump-desktop watcher
+├── archived/           # Retired tools and configs, not installed
 └── .ignore             # fd/rg ignore list for the Neovim pickers (make install-search)
 ```
 
@@ -231,25 +230,6 @@ jump-display next --focus    # Jump to next monitor and activate window under cu
 jump-display 1               # Jump to display 1 (leftmost)
 jump-display 2               # Jump to display 2
 jump-display list            # List connected monitors and positions
-```
-
-### jump-desktop - Desktop / Space Switcher with Window Autofocus
-
-Autofocuses the frontmost window on the destination space whenever you switch Desktops (via keyboard `Ctrl + Left/Right`, trackpad gesture, or Raycast), or on-demand:
-
-```bash
-jump-desktop focus           # Autofocus top window on current desktop right now
-jump-desktop --watch         # Background watcher daemon (managed via LaunchAgent)
-```
-
-### clean-url - Instant Tracker Stripper & URL Cleaner
-
-Strips tracking query parameters (`utm_*`, `fbclid`, `gclid`, `si`, etc.) from URLs and clipboard:
-
-```bash
-clean-url "https://youtu.be/xyz?si=track123&utm_source=share"
-clean-url                    # Clean current clipboard content in-place
-clean-url --watch            # Run lightweight background watcher on clipboard
 ```
 
 ### link-router - Cross-Browser & Multi-Profile Smart URL Router

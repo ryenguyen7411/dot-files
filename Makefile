@@ -7,12 +7,12 @@ PACKAGES := shell nvim kitty tmux git starship bat raycast vorssaint
 BACKUP_DIR := $(HOME)/.dotfiles-backup
 
 # Standalone tools linked into ~/.local/bin
-SWIFT_TOOLS := imgcopy jump-display jump-desktop clean-url link-router
-SCRIPT_TOOLS := tms tmux-ssh-passthrough shottr-optimize shottr-upload
+SWIFT_TOOLS := jump-display link-router
+SCRIPT_TOOLS := tms tmux-ssh-passthrough
 SWIFT_BINS := $(addprefix tools/,$(SWIFT_TOOLS))
 
 # Bash scripts checked by `make lint` (zsh files are syntax-checked with zsh -n)
-SHELL_SCRIPTS := tools/tms tools/tmux-ssh-passthrough tools/shottr-optimize tools/shottr-upload tools/install-ubuntu-server.sh \
+SHELL_SCRIPTS := tools/tms tools/tmux-ssh-passthrough tools/install-ubuntu-server.sh \
 	$(wildcard raycast/.config/raycast/scripts/*.sh)
 ZSH_FILES := shell/.zshrc shell/.zprofile $(wildcard shell/.config/zsh/*.zsh) \
 	shell/.config/zsh/claude-popup shell/.config/zsh/opencode-popup
@@ -20,7 +20,7 @@ ZSH_FILES := shell/.zshrc shell/.zprofile $(wildcard shell/.config/zsh/*.zsh) \
 .PHONY: all help check dry-run backup
 .PHONY: install install-force install-shell install-nvim install-kitty install-tmux install-git install-starship
 .PHONY: install-vorssaint uninstall-vorssaint install-bat install-raycast install-ssh install-tools install-search install-ubuntu-server
-.PHONY: install-jump-desktop-service uninstall-jump-desktop-service install-zinit install-difftastic
+.PHONY: install-zinit install-difftastic
 .PHONY: uninstall uninstall-shell uninstall-nvim uninstall-kitty uninstall-tmux uninstall-git uninstall-starship
 .PHONY: uninstall-bat uninstall-ssh uninstall-raycast uninstall-search restow update lint lint-fix brew-install brew-dump brew-check
 
@@ -63,7 +63,7 @@ backup:
 # Installation
 #------------------------------------------------------------------------------
 
-install: check install-shell install-nvim install-kitty install-tmux install-git install-starship install-tools install-jump-desktop-service install-raycast install-vorssaint install-bat install-search install-ssh
+install: check install-shell install-nvim install-kitty install-tmux install-git install-starship install-tools install-raycast install-vorssaint install-bat install-search install-ssh
 	@echo ""
 	@echo "✓ All packages installed"
 	@echo ""
@@ -148,7 +148,6 @@ install-starship:
 install-vorssaint:
 	@echo "Installing vorssaint settings..."
 	@mkdir -p $(HOME)/.config/vorssaint
-	$(call move_aside,.config/vorssaint/settings.plist)
 	$(STOW) $(STOW_FLAGS) vorssaint
 
 install-bat:
@@ -194,9 +193,6 @@ install-ssh:
 tools/%: tools/%.swift
 	swiftc -O $< -o $@
 
-tools/jump-desktop: tools/jump-desktop.swift tools/jump-desktop-Info.plist
-	swiftc -O -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker tools/jump-desktop-Info.plist $< -o $@
-	codesign -s - --force --identifier com.colorye.jump-desktop $@
 
 install-tools: $(SWIFT_BINS)
 	@echo "Installing standalone tools..."
@@ -214,27 +210,6 @@ install-raycast:
 #------------------------------------------------------------------------------
 # LaunchAgent Services
 #------------------------------------------------------------------------------
-
-install-jump-desktop-service:
-	@if [ "$$(uname)" = "Darwin" ]; then \
-		echo "Installing jump-desktop background service..."; \
-		mkdir -p $(HOME)/Library/LaunchAgents; \
-		rm -f $(HOME)/Library/LaunchAgents/com.colorye.jump-desktop.plist; \
-		sed 's|__HOME__|$(HOME)|g; s|/Users/[^/]*/\.local|$(HOME)/.local|g' $(CURDIR)/launchd/com.colorye.jump-desktop.plist > $(HOME)/Library/LaunchAgents/com.colorye.jump-desktop.plist; \
-		launchctl bootout gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.colorye.jump-desktop.plist 2>/dev/null || true; \
-		launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.colorye.jump-desktop.plist 2>/dev/null || \
-			launchctl load $(HOME)/Library/LaunchAgents/com.colorye.jump-desktop.plist; \
-		echo "✓ jump-desktop watcher service installed and loaded"; \
-	fi
-
-uninstall-jump-desktop-service:
-	@if [ "$$(uname)" = "Darwin" ]; then \
-		echo "Stopping and removing jump-desktop service..."; \
-		launchctl bootout gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.colorye.jump-desktop.plist 2>/dev/null || \
-			launchctl unload $(HOME)/Library/LaunchAgents/com.colorye.jump-desktop.plist 2>/dev/null || true; \
-		rm -f $(HOME)/Library/LaunchAgents/com.colorye.jump-desktop.plist; \
-		echo "✓ jump-desktop service uninstalled"; \
-	fi
 
 #------------------------------------------------------------------------------
 # Shell Plugin Manager (Zinit)
@@ -272,7 +247,7 @@ install-difftastic:
 # Uninstallation
 #------------------------------------------------------------------------------
 
-uninstall: uninstall-jump-desktop-service uninstall-shell uninstall-nvim uninstall-kitty uninstall-tmux uninstall-git uninstall-starship uninstall-bat uninstall-ssh uninstall-raycast uninstall-vorssaint uninstall-search
+uninstall: uninstall-shell uninstall-nvim uninstall-kitty uninstall-tmux uninstall-git uninstall-starship uninstall-bat uninstall-ssh uninstall-raycast uninstall-vorssaint uninstall-search
 	@for tool in $(SWIFT_TOOLS) $(SCRIPT_TOOLS); do rm -f $(HOME)/.local/bin/$$tool; done
 	@echo "✓ All packages uninstalled"
 
