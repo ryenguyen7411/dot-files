@@ -42,7 +42,8 @@ Commands:
   setup            Enable Screen Sharing for your user and keep the Mac awake on AC power (sudo)
   status           Show Tailscale, Screen Sharing and sleep state
   list             List the other Macs on your tailnet
-  connect [name]   Open Screen Sharing to a Mac on your tailnet (name optional if only one is online)
+  connect [name] [-u user]  Open Screen Sharing to a Mac on your tailnet (name optional if only one is online;
+                   the login user is remembered in ~/.config/remote-desktop/users)
   undo             Disable Screen Sharing and restore the previous AC sleep setting (sudo)
 
 Run `setup` on both Macs, then `connect` from either one.
@@ -210,12 +211,43 @@ cmd_setup() {
   info "Connect from the other Mac with: remote-desktop connect"
 }
 
+# Login user remembered for a Mac: ~/.config/remote-desktop/users holds one "tailscale-name=user" per line
+saved_user_for() {
+  local file="${XDG_CONFIG_HOME:-$HOME/.config}/remote-desktop/users"
+  [[ -f "$file" ]] || return 0
+  awk -F= -v name="$1" '$1 == name { print $2; exit }' "$file"
+}
+
+remember_user() {
+  local dir="${XDG_CONFIG_HOME:-$HOME/.config}/remote-desktop"
+  local file="$dir/users" tmp
+  mkdir -p "$dir"
+  tmp="$(mktemp)"
+  { [[ -f "$file" ]] && grep -v "^$1=" "$file" || true; } >"$tmp"
+  echo "$1=$2" >>"$tmp"
+  mv "$tmp" "$file"
+}
+
 cmd_connect() {
   require_macos
   require_jq
   require_tailscale_running
 
-  local wanted="${1:-}" dns host ip online
+  local wanted="" user="" dns host ip online
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -u | --user)
+        [[ -n "${2:-}" ]] || die "$1 needs a user name"
+        user="$2"
+        shift 2
+        ;;
+      *)
+        wanted="$1"
+        shift
+        ;;
+    esac
+  done
+
   local match_ip="" match_name="" match_online="" online_count=0
   local wanted_lower
   wanted_lower="$(printf '%s' "$wanted" | tr '[:upper:]' '[:lower:]')"
@@ -245,8 +277,19 @@ cmd_connect() {
   fi
   [[ "$match_online" == "true" ]] || warn "$match_name is offline; the connection will probably time out."
 
+  if [[ -n "$user" ]]; then
+    remember_user "$match_name" "$user"
+  else
+    user="$(saved_user_for "$match_name")"
+  fi
+
+  # Use the Tailscale name, not the IP: macOS stores the saved password per host name, so the
+  # same name every time lets the Keychain answer the login prompt.
+  local target="vnc://$match_name"
+  [[ -n "$user" ]] && target="vnc://$user@$match_name"
   ok "Opening Screen Sharing to $match_name ($match_ip)"
-  open "vnc://$match_ip"
+  [[ -n "$user" ]] || info "Tip: remote-desktop connect $match_name -u <login user> remembers the user name"
+  open "$target"
 }
 
 cmd_undo() {
