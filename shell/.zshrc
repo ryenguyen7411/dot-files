@@ -170,3 +170,4 @@ fi
 
 zsh_debug "ZSH configuration loaded successfully"
 
+eval "$(direnv hook zsh)"
