@@ -44,6 +44,8 @@ Commands:
   list             List the other Macs on your tailnet
   connect [name] [-u user]  Open Screen Sharing to a Mac on your tailnet (name optional if only one is online;
                    the login user is remembered in ~/.config/remote-desktop/users)
+  autolock on|off  Lock this Mac when the last remote Screen Sharing client disconnects (LaunchAgent;
+                   `setup` turns it on, `undo` turns it off)
   undo             Disable Screen Sharing and restore the previous AC sleep setting (sudo)
 
 Run `setup` on both Macs, then `connect` from either one.
@@ -100,6 +102,81 @@ ac_sleep_minutes() {
     ac && $1 == "sleep" { print $2; exit }'
 }
 
+SCREEN_SHARING_PORT=5900
+AUTOLOCK_LABEL="com.colorye.remote-desktop-autolock"
+AUTOLOCK_PLIST="$HOME/Library/LaunchAgents/$AUTOLOCK_LABEL.plist"
+AUTOLOCK_POLL_SECONDS=5
+# Consecutive empty polls before locking, so a quick reconnect does not lock the Mac
+AUTOLOCK_GRACE_POLLS=2
+
+# Number of established Screen Sharing connections (local port 5900)
+screen_sharing_clients() {
+  netstat -an -p tcp 2>/dev/null |
+    awk -v port="$SCREEN_SHARING_PORT" '$6 == "ESTABLISHED" && $4 ~ ("\\." port "$") { count++ } END { print count + 0 }'
+}
+
+# Runs in a LaunchAgent: locks the Mac once the last remote client disconnects.
+# "pmset displaysleepnow" forces the display off even while caffeinate holds a display assertion;
+# the lock itself comes from "Require password: Immediately" in System Settings > Lock Screen.
+cmd_watch() {
+  require_macos
+  local previous=0 current empty_polls=0
+  while true; do
+    current="$(screen_sharing_clients || echo 0)"
+    if [[ "$current" -gt 0 ]]; then
+      previous="$current"
+      empty_polls=0
+    elif [[ "$previous" -gt 0 ]]; then
+      empty_polls=$((empty_polls + 1))
+      if [[ "$empty_polls" -ge "$AUTOLOCK_GRACE_POLLS" ]]; then
+        pmset displaysleepnow || true
+        printf '%s locked after remote disconnect\n' "$(date '+%F %T')"
+        previous=0
+        empty_polls=0
+      fi
+    fi
+    sleep "$AUTOLOCK_POLL_SECONDS"
+  done
+}
+
+autolock_loaded() {
+  launchctl print "gui/$(id -u)/$AUTOLOCK_LABEL" >/dev/null 2>&1
+}
+
+cmd_autolock_install() {
+  require_macos
+  mkdir -p "$STATE_DIR" "$(dirname "$AUTOLOCK_PLIST")"
+  cat >"$AUTOLOCK_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AUTOLOCK_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$(realpath "$0")</string><string>watch</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$STATE_DIR/autolock.log</string>
+  <key>StandardErrorPath</key><string>$STATE_DIR/autolock.log</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$AUTOLOCK_LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$AUTOLOCK_PLIST"
+  ok "auto-lock on disconnect is on (LaunchAgent $AUTOLOCK_LABEL)"
+  if [[ "$(sysadminctl -screenLock status 2>&1)" != *"immediate"* ]]; then
+    warn "Lock Screen delay is not 'Immediately': System Settings > Lock Screen > Require password after screen saver begins or display is turned off"
+  fi
+}
+
+cmd_autolock_remove() {
+  launchctl bootout "gui/$(id -u)/$AUTOLOCK_LABEL" 2>/dev/null || true
+  rm -f "$AUTOLOCK_PLIST"
+  ok "auto-lock on disconnect is off"
+}
+
 cmd_list() {
   require_macos
   require_jq
@@ -150,6 +227,18 @@ cmd_status() {
   fi
   if [[ "$(pmset -g batt | head -1)" == *"Battery Power"* ]]; then
     info "on battery now: the AC-only sleep setting does not apply"
+  fi
+
+  printf "\n${C_BOLD}Auto-lock on disconnect${C_RESET}\n"
+  if autolock_loaded; then
+    ok "watching Screen Sharing clients ($(screen_sharing_clients) connected now)"
+  else
+    warn "not running (run: remote-desktop autolock on)"
+  fi
+  if [[ "$(sysadminctl -screenLock status 2>&1)" == *"immediate"* ]]; then
+    ok "Lock Screen requires the password immediately"
+  else
+    warn "Lock Screen delay is not 'Immediately': the display turns off but the Mac stays unlocked"
   fi
 
   printf "\n${C_BOLD}Other Macs on your tailnet${C_RESET}\n"
@@ -204,6 +293,8 @@ cmd_setup() {
   warn "Screen Sharing is switched off and on once in System Settings > General > Sharing."
   warn "Opening that pane now; toggle Screen Sharing off, then on, with $USER allowed."
   open "x-apple.systempreferences:com.apple.Sharing-Settings.extension" 2>/dev/null || true
+
+  cmd_autolock_install
 
   info "Nothing is exposed beyond the Tailscale tunnel and your Mac login."
   info "On a laptop, keep it plugged in with the lid open, or use clamshell mode with a display."
@@ -297,6 +388,7 @@ cmd_undo() {
   info "Screen Sharing and sleep settings need administrator rights."
   sudo -v
 
+  cmd_autolock_remove
   sudo launchctl bootout "$SCREEN_SHARING_SERVICE" 2>/dev/null || true
   sudo launchctl disable "$SCREEN_SHARING_SERVICE"
   ok "Screen Sharing is off"
@@ -326,6 +418,14 @@ case "${1:-}" in
     cmd_connect "$@"
     ;;
   undo) cmd_undo ;;
+  watch) cmd_watch ;;
+  autolock)
+    case "${2:-}" in
+      on) cmd_autolock_install ;;
+      off) cmd_autolock_remove ;;
+      *) die "Usage: remote-desktop autolock on|off" ;;
+    esac
+    ;;
   "" | -h | --help | help) usage ;;
   *)
     usage >&2
