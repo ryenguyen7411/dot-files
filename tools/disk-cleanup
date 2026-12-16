@@ -1,0 +1,827 @@
+#!/usr/bin/env bash
+#
+# disk-cleanup - free disk space taken by developer caches, Docker and stale project folders
+# - Finds what is installed (Mole, Homebrew, npm, pnpm, Yarn, bun, uv, pip, Go, Cargo, Gradle, Xcode,
+#   Docker, fnm, Playwright) and skips the rest; macOS and Linux, bash 3.2 or newer, one file
+# - Safe steps (caches that refill on their own) run by default. Aggressive steps (Docker data,
+#   stale node_modules, merged git worktrees, unused Node versions) need --all or --only, show what
+#   they would remove and ask first
+# - --dry-run shows what every step would remove and deletes nothing
+# - Settings: ~/.config/disk-cleanup/config (`disk-cleanup --init` writes a commented one)
+# - Your own steps: ~/.config/disk-cleanup/steps.d/*.sh (see `disk-cleanup --help`)
+#
+
+set -o pipefail
+
+VERSION="1.0.0"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_GREEN=$'\033[38;2;158;206;106m'
+  C_YELLOW=$'\033[38;2;224;175;104m'
+  C_RED=$'\033[38;2;247;118;142m'
+  C_BLUE=$'\033[38;2;122;162;247m'
+  C_COMMENT=$'\033[38;2;86;95;137m'
+else
+  C_RESET='' C_BOLD='' C_GREEN='' C_YELLOW='' C_RED='' C_BLUE='' C_COMMENT=''
+fi
+
+CONFIG_DIR="${DISK_CLEANUP_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/disk-cleanup}"
+CONFIG_FILE="$CONFIG_DIR/config"
+STEPS_DIR="$CONFIG_DIR/steps.d"
+
+# Defaults; the config file and the command line override them
+PROJECT_ROOTS=()
+STALE_DAYS=30
+ARTIFACT_NAMES="node_modules .next .nuxt .turbo .svelte-kit .parcel-cache"
+DOCKER_PRUNE_VOLUMES="anonymous"
+SKIP_STEPS=""
+EXTRA_STEPS=""
+REPO_SEARCH_DEPTH=5
+
+DRY_RUN=0
+ALL=0
+YES=0
+VERBOSE=0
+ONLY=""
+CLI_SKIP=""
+CLI_ROOTS=()
+CLI_STALE_DAYS=""
+
+ESTIMATE_KB=0
+FAILED_STEPS=""
+WORK_DIR=""
+
+#------------------------------------------------------------------------------
+# Output and helpers (also available to custom steps)
+#------------------------------------------------------------------------------
+
+ok() { printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '  %s⚠%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+info() { printf '  %s%s%s\n' "$C_COMMENT" "$*" "$C_RESET"; }
+die() {
+  printf '%s✗%s %s\n' "$C_RED" "$C_RESET" "$*" >&2
+  exit 1
+}
+has() { command -v "$1" >/dev/null 2>&1; }
+dry() { [[ "$DRY_RUN" == 1 ]]; }
+is_macos() { [[ "$(uname -s)" == "Darwin" ]]; }
+
+# Kilobytes -> "1.5 GB"
+human_kb() {
+  awk -v kb="${1:-0}" 'BEGIN {
+    split("KB MB GB TB", unit, " "); i = 1
+    while (kb >= 1024 && i < 4) { kb /= 1024; i++ }
+    if (i == 1) printf "%d %s", kb, unit[i]; else printf "%.1f %s", kb, unit[i]
+  }'
+}
+
+# "1.2GB", "350 MB", "12kB" -> kilobytes (0 when it cannot parse)
+to_kb() {
+  printf '%s\n' "$1" | awk '{
+    s = toupper($0); gsub(/[ \t]/, "", s)
+    if (match(s, /^[0-9.]+/) == 0) { print 0; exit }
+    n = substr(s, 1, RLENGTH); u = substr(s, RLENGTH + 1)
+    if (u ~ /^T/) n *= 1073741824; else if (u ~ /^G/) n *= 1048576; else if (u ~ /^M/) n *= 1024
+    else if (u ~ /^K/) n *= 1; else n /= 1024
+    printf "%d\n", n
+  }'
+}
+
+path_kb() { du -sk "$1" 2>/dev/null | awk '{ print $1; found = 1 } END { if (!found) print 0 }'; }
+free_kb() { df -Pk "$HOME" | awk 'NR == 2 { print $4 }'; }
+estimate() { ESTIMATE_KB=$((ESTIMATE_KB + ${1:-0})); }
+
+# Prints "label: path (size)" and counts the size towards the dry-run total
+show_size() {
+  local label=$1 path=$2 kb
+  [[ -e "$path" ]] || return 0
+  kb="$(path_kb "$path")"
+  info "$label: $path ($(human_kb "$kb"))"
+  estimate "$kb"
+}
+
+# Runs a command, or prints it in dry-run mode
+run() {
+  if dry; then
+    printf '  %swould run:%s' "$C_YELLOW" "$C_RESET"
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  if [[ "$VERBOSE" == 1 ]]; then
+    printf '  %s$' "$C_COMMENT"
+    printf ' %q' "$@"
+    printf '%s\n' "$C_RESET"
+  fi
+  "$@"
+}
+
+# Deletes a file or folder, or prints what it would delete in dry-run mode.
+# Refuses relative paths, $HOME itself and anything less than three levels deep.
+remove_path() {
+  local path=${1%/} kb depth
+  [[ -e "$path" || -L "$path" ]] || return 0
+  [[ "$path" == /* ]] || die "remove_path: refusing relative path '$path'"
+  depth="$(printf '%s' "$path" | tr -cd '/' | wc -c | tr -d ' ')"
+  if [[ "$path" == "$HOME" || "$depth" -lt 3 ]]; then
+    die "remove_path: refusing to remove '$path'"
+  fi
+  kb="$(path_kb "$path")"
+  if dry; then
+    printf '  %swould remove%s %s %s(%s)%s\n' "$C_YELLOW" "$C_RESET" "$path" "$C_COMMENT" "$(human_kb "$kb")" "$C_RESET"
+    estimate "$kb"
+    return 0
+  fi
+  rm -rf -- "$path" && printf '  removed %s %s(%s)%s\n' "$path" "$C_COMMENT" "$(human_kb "$kb")" "$C_RESET"
+}
+
+in_list() {
+  local item=$1 list=",${2// /,},"
+  [[ "$list" == *",$item,"* ]]
+}
+
+#------------------------------------------------------------------------------
+# Step registry
+#------------------------------------------------------------------------------
+
+STEP_NAMES=()
+STEP_TIERS=()
+STEP_DESCS=()
+STEP_MOLE=()
+
+# register_step NAME safe|aggressive "description" [covered-by-mole: 1]
+# A step defines NAME_clean and optionally NAME_available and NAME_preview.
+register_step() {
+  local name=$1 tier=$2 desc=$3 mole=${4:-0} i
+  [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || die "step name '$name': use lowercase letters, digits and _"
+  [[ "$tier" == safe || "$tier" == aggressive ]] || die "step $name: tier must be safe or aggressive"
+  for i in "${!STEP_NAMES[@]}"; do
+    if [[ "${STEP_NAMES[$i]}" == "$name" ]]; then
+      STEP_TIERS[i]=$tier STEP_DESCS[i]=$desc STEP_MOLE[i]=$mole
+      return 0
+    fi
+  done
+  STEP_NAMES+=("$name")
+  STEP_TIERS+=("$tier")
+  STEP_DESCS+=("$desc")
+  STEP_MOLE+=("$mole")
+}
+
+step_defines() { declare -F "${1}_$2" >/dev/null; }
+
+step_available() {
+  step_defines "$1" available || return 0
+  "${1}_available"
+}
+
+#------------------------------------------------------------------------------
+# Built-in steps: safe (caches that refill on their own)
+#------------------------------------------------------------------------------
+
+register_step mole safe "Mole: app, browser, system and developer caches (mo clean)"
+mole_bin() {
+  if has mole; then
+    echo mole
+  elif has mo && mo --help 2>&1 | grep -qi 'mole'; then
+    echo mo
+  else
+    return 1
+  fi
+}
+mole_available() { mole_bin >/dev/null; }
+mole_preview() {
+  local bin output potential
+  bin="$(mole_bin)"
+  info "asking $bin what it would clean (this can take a minute)..."
+  output="$("$bin" clean --dry-run </dev/null 2>&1 | sed $'s/\033\\[[0-9;]*m//g')"
+  if [[ "$VERBOSE" == 1 ]]; then
+    printf '%s\n' "$output" | sed 's/^/    /'
+  else
+    printf '%s\n' "$output" | grep -E 'Potential space|Detailed file list' | sed 's/^ */  /'
+  fi
+  potential="$(printf '%s\n' "$output" | sed -n 's/.*Potential space: *\([0-9.]* *[KMGT]*B\).*/\1/p' | head -1)"
+  [[ -n "$potential" ]] && estimate "$(to_kb "$potential")"
+}
+mole_clean() { run "$(mole_bin)" clean; }
+
+register_step brew safe "Homebrew: old versions and download cache" 1
+brew_available() { has brew; }
+brew_preview() {
+  local line
+  line="$(brew cleanup --prune=all -n 2>/dev/null | grep -i 'would free' | tail -1)"
+  [[ -n "$line" ]] && info "$line" && estimate "$(to_kb "$(printf '%s' "$line" | sed -n 's/.*approximately \([0-9.]*[KMGT]*B\).*/\1/p')")"
+  return 0
+}
+brew_clean() { run brew cleanup --prune=all; }
+
+register_step npm safe "npm: package cache" 1
+npm_available() { has npm; }
+npm_preview() { show_size "cache" "$(npm config get cache 2>/dev/null)/_cacache"; }
+npm_clean() { run npm cache clean --force; }
+
+register_step pnpm safe "pnpm: store packages no project uses any more" 1
+pnpm_available() { has pnpm; }
+pnpm_preview() {
+  local store
+  store="$(cd "$HOME" && pnpm store path 2>/dev/null)"
+  [[ -d "$store" ]] && info "store: $store ($(human_kb "$(path_kb "$store")"), prune keeps what projects still use)"
+  return 0
+}
+pnpm_clean() { (cd "$HOME" && run pnpm store prune); }
+
+register_step yarn safe "Yarn 1: package cache" 1
+yarn_cache_dir() { (cd "$HOME" && yarn cache dir 2>/dev/null); }
+yarn_available() { has yarn && [[ -d "$(yarn_cache_dir)" ]]; }
+yarn_preview() { show_size "cache" "$(yarn_cache_dir)"; }
+yarn_clean() { (cd "$HOME" && run yarn cache clean); }
+
+register_step yarn_berry safe "Yarn 2+: global package cache"
+yarn_berry_dir() { echo "${YARN_GLOBAL_FOLDER:-$HOME/.yarn/berry}/cache"; }
+yarn_berry_available() { [[ -d "$(yarn_berry_dir)" ]]; }
+yarn_berry_clean() { remove_path "$(yarn_berry_dir)"; }
+
+register_step bun safe "bun: package cache" 1
+bun_available() { has bun; }
+bun_preview() { show_size "cache" "${BUN_INSTALL_CACHE_DIR:-$HOME/.bun/install/cache}"; }
+bun_clean() { run bun pm cache rm; }
+
+register_step uv safe "uv: Python package cache" 1
+uv_available() { has uv; }
+uv_preview() { show_size "cache" "$(uv cache dir 2>/dev/null)"; }
+uv_clean() { run uv cache clean; }
+
+register_step pip safe "pip: Python package cache" 1
+pip_bin() { if has pip3; then echo pip3; elif has pip; then echo pip; else return 1; fi; }
+pip_available() { pip_bin >/dev/null && "$(pip_bin)" cache dir >/dev/null 2>&1; }
+pip_preview() { show_size "cache" "$("$(pip_bin)" cache dir 2>/dev/null)"; }
+pip_clean() { run "$(pip_bin)" cache purge; }
+
+register_step go safe "Go: build cache"
+go_available() { has go; }
+go_preview() { show_size "cache" "$(go env GOCACHE 2>/dev/null)"; }
+go_clean() { run go clean -cache; }
+
+register_step cargo safe "Cargo: downloaded crates and git checkouts" 1
+cargo_home() { echo "${CARGO_HOME:-$HOME/.cargo}"; }
+cargo_available() { [[ -d "$(cargo_home)/registry" || -d "$(cargo_home)/git" ]]; }
+cargo_clean() {
+  remove_path "$(cargo_home)/registry/cache"
+  remove_path "$(cargo_home)/registry/src"
+  remove_path "$(cargo_home)/git/checkouts"
+}
+
+register_step gradle safe "Gradle: dependency and build caches" 1
+gradle_available() { [[ -d "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" ]]; }
+gradle_clean() {
+  if has gradle; then run gradle --stop >/dev/null; fi
+  remove_path "${GRADLE_USER_HOME:-$HOME/.gradle}/caches"
+}
+
+register_step xcode safe "Xcode: DerivedData and unavailable simulators" 1
+xcode_available() { is_macos && [[ -d "$HOME/Library/Developer/Xcode/DerivedData" ]]; }
+xcode_clean() {
+  local item
+  for item in "$HOME/Library/Developer/Xcode/DerivedData"/*; do
+    remove_path "$item"
+  done
+  if xcrun simctl help >/dev/null 2>&1; then run xcrun simctl delete unavailable; fi
+}
+
+#------------------------------------------------------------------------------
+# Built-in steps: aggressive (ask first, need --all or --only)
+#------------------------------------------------------------------------------
+
+register_step docker aggressive "Docker: stopped containers, unused images, networks, build cache and volumes"
+docker_available() { has docker && docker info >/dev/null 2>&1; }
+docker_preview() {
+  local reclaimable size
+  docker system df | sed 's/^/    /'
+  while read -r reclaimable _; do
+    size="$(to_kb "$reclaimable")"
+    estimate "$size"
+  done < <(docker system df --format '{{.Reclaimable}}' 2>/dev/null)
+  case "$DOCKER_PRUNE_VOLUMES" in
+    all) info "volumes: every unused one, named ones included (DOCKER_PRUNE_VOLUMES=all)" ;;
+    anonymous) info "volumes: unused anonymous ones only; named ones stay (set DOCKER_PRUNE_VOLUMES=all to drop them)" ;;
+    *) info "volumes: kept (DOCKER_PRUNE_VOLUMES=$DOCKER_PRUNE_VOLUMES)" ;;
+  esac
+}
+docker_clean() {
+  run docker system prune --all --force || return 1
+  case "$DOCKER_PRUNE_VOLUMES" in
+    all) run docker volume prune --all --force ;;
+    anonymous) run docker volume prune --force ;;
+  esac
+}
+
+# Folders that hold git repos (config, --root, or the usual places that exist)
+project_roots() {
+  local root
+  if [[ ${#PROJECT_ROOTS[@]} -gt 0 ]]; then
+    for root in "${PROJECT_ROOTS[@]}"; do [[ -d "$root" ]] && echo "${root%/}"; done
+    return 0
+  fi
+  for root in projects code src dev Developer workspace repos git; do
+    [[ -d "$HOME/$root" ]] && echo "$HOME/$root"
+  done
+}
+
+artifact_find_args() {
+  local name first=1
+  for name in $ARTIFACT_NAMES; do
+    [[ "$first" == 1 ]] || printf '%s\n' -o
+    printf '%s\n' -name "$name"
+    first=0
+  done
+}
+
+# True when the project had a commit or a file change in the last STALE_DAYS days
+project_is_recent() {
+  local project=$1 last_commit cutoff
+  cutoff=$(($(date +%s) - STALE_DAYS * 86400))
+  last_commit="$(git -C "$project" log -1 --format=%ct 2>/dev/null)"
+  [[ -n "$last_commit" && "$last_commit" -gt "$cutoff" ]] && return 0
+  local -a names=()
+  while IFS= read -r arg; do names+=("$arg"); done < <(artifact_find_args)
+  [[ -n "$(find "$project" \( -name .git -o "${names[@]}" \) -prune -o -type f -mtime -"$STALE_DAYS" -print 2>/dev/null | head -1)" ]]
+}
+
+register_step stale_artifacts aggressive "node_modules and build caches in projects untouched for STALE_DAYS days"
+stale_artifacts_available() { [[ -n "$ARTIFACT_NAMES" && -n "$(project_roots)" ]]; }
+stale_artifacts_collect() {
+  local list="$WORK_DIR/stale_artifacts" root dir project status cache="" arg
+  [[ -f "$list" ]] && return 0
+  local -a names=()
+  while IFS= read -r arg; do names+=("$arg"); done < <(artifact_find_args)
+  : >"$list.tmp"
+  while IFS= read -r root; do
+    info "scanning $root (stale = nothing changed for $STALE_DAYS days)..."
+    while IFS= read -r -d '' dir; do
+      project="$(git -C "$(dirname "$dir")" rev-parse --show-toplevel 2>/dev/null || dirname "$dir")"
+      case "$cache" in
+        *$'\n'"1 $project"$'\n'*) status=1 ;;
+        *$'\n'"0 $project"$'\n'*) status=0 ;;
+        *)
+          if project_is_recent "$project"; then status=1; else status=0; fi
+          cache="$cache"$'\n'"$status $project"$'\n'
+          ;;
+      esac
+      [[ "$status" == 0 ]] && printf '%s\t%s\n' "$(path_kb "$dir")" "$dir" >>"$list.tmp"
+    done < <(find "$root" -name .git -prune -o -type d \( "${names[@]}" \) -print0 -prune 2>/dev/null)
+  done < <(project_roots)
+  sort -rn "$list.tmp" >"$list"
+}
+stale_artifacts_preview() {
+  local list="$WORK_DIR/stale_artifacts" count total
+  stale_artifacts_collect
+  count="$(wc -l <"$list" | tr -d ' ')"
+  total="$(awk -F'\t' '{ s += $1 } END { print s + 0 }' "$list")"
+  info "$count folders, $(human_kb "$total") in stale projects"
+}
+stale_artifacts_clean() {
+  local kb dir
+  stale_artifacts_collect
+  while IFS=$'\t' read -r kb dir; do
+    remove_path "$dir"
+  done <"$WORK_DIR/stale_artifacts"
+}
+
+register_step worktrees aggressive "git worktrees whose branch is merged or deleted on the remote (clean ones only)"
+worktrees_available() { has git && [[ -n "$(project_roots)" ]]; }
+worktree_repos() {
+  local root
+  while IFS= read -r root; do
+    find "$root" -maxdepth "$REPO_SEARCH_DEPTH" \( -name node_modules -prune \) -o \( -type d -name .git -print -prune \) 2>/dev/null
+  done < <(project_roots) | sed 's|/\.git$||' | sort -u
+}
+worktree_base() {
+  local repo=$1 base branch
+  base="$(git -C "$repo" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)"
+  if [[ -z "$base" ]]; then
+    for branch in main master; do
+      git -C "$repo" show-ref --verify -q "refs/heads/$branch" && base=$branch && break
+    done
+  fi
+  echo "$base"
+}
+# Prints "remove|keep|prune<TAB>reason" for one worktree
+worktree_verdict() {
+  local repo=$1 path=$2 branch=$3 flags=$4 base=$5 track upstream
+  [[ "$flags" == *prunable* ]] && printf 'prune\tfolder is gone\n' && return
+  [[ "$flags" == *locked* ]] && printf 'keep\tlocked\n' && return
+  [[ -z "$branch" ]] && printf 'keep\tdetached HEAD\n' && return
+  [[ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]] && printf 'keep\tuncommitted changes\n' && return
+  track="$(git -C "$repo" for-each-ref --format='%(upstream:track)' "refs/heads/$branch")"
+  [[ "$track" == "[gone]" ]] && printf 'remove\tbranch deleted on the remote\n' && return
+  upstream="$(git -C "$repo" for-each-ref --format='%(upstream:short)' "refs/heads/$branch")"
+  if [[ -n "$base" && -n "$upstream" ]] && git -C "$repo" merge-base --is-ancestor "refs/heads/$branch" "$base" 2>/dev/null; then
+    printf 'remove\tmerged into %s\n' "$base"
+    return
+  fi
+  printf 'keep\tnot merged\n'
+}
+worktrees_clean() {
+  local repo base line path branch flags verdict reason first needs_prune
+  while IFS= read -r repo; do
+    base="$(worktree_base "$repo")"
+    first=1 needs_prune=0 path="" branch="" flags=""
+    while IFS= read -r line; do
+      case "$line" in
+        "worktree "*) path=${line#worktree } ;;
+        "branch refs/heads/"*) branch=${line#branch refs/heads/} ;;
+        locked* | prunable*) flags="$flags ${line%% *}" ;;
+        "")
+          if [[ -n "$path" && "$first" == 0 ]]; then
+            IFS=$'\t' read -r verdict reason < <(worktree_verdict "$repo" "$path" "$branch" "$flags" "$base")
+            case "$verdict" in
+              remove)
+                info "$path: $reason"
+                if dry; then
+                  estimate "$(path_kb "$path")"
+                  run git -C "$repo" worktree remove "$path"
+                else
+                  if run git -C "$repo" worktree remove "$path"; then ok "removed $path"; else warn "could not remove $path"; fi
+                fi
+                ;;
+              prune) needs_prune=1 && info "$path: $reason" ;;
+              *) [[ "$VERBOSE" == 1 ]] && info "keep $path ($reason)" ;;
+            esac
+          fi
+          [[ -n "$path" ]] && first=0
+          path="" branch="" flags=""
+          ;;
+      esac
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null && echo)
+    [[ "$needs_prune" == 1 ]] && run git -C "$repo" worktree prune
+  done < <(worktree_repos)
+  return 0
+}
+
+register_step node_versions aggressive "fnm: Node versions no project pins, plus links left by closed shells"
+node_versions_available() { has fnm; }
+fnm_dir() {
+  local dir
+  for dir in "${FNM_DIR:-}" "${XDG_DATA_HOME:-$HOME/.local/share}/fnm" "$HOME/Library/Application Support/fnm" "$HOME/.fnm"; do
+    [[ -n "$dir" && -d "$dir/node-versions" ]] && echo "$dir" && return 0
+  done
+  return 1
+}
+# Node versions pinned by .nvmrc, .node-version and .tool-versions files in the project roots
+node_pins() {
+  local root file
+  while IFS= read -r root; do
+    while IFS= read -r -d '' file; do
+      case "$file" in
+        */.tool-versions) awk '$1 == "nodejs" || $1 == "node" { print $2 }' "$file" ;;
+        *) head -1 "$file" && echo ;;
+      esac
+    done < <(find "$root" \( -name node_modules -o -name .git \) -prune -o -type f \( -name .nvmrc -o -name .node-version -o -name .tool-versions \) -print0 2>/dev/null)
+  done < <(project_roots) | tr -d ' \r' | sed 's/^v//' | grep -v '^$' | sort -u
+}
+node_versions_plan() {
+  local installed default keep="" pin version newest odd_pins=""
+  installed="$(fnm list 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | uniq)"
+  [[ -z "$installed" ]] && return 0
+  default="$(fnm list 2>/dev/null | grep -w default | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/^v//')"
+  newest="$(printf '%s\n' "$installed" | tail -1)"
+  keep=" $default $newest "
+  while IFS= read -r pin; do
+    if [[ "$pin" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+      version="$(printf '%s\n' "$installed" | awk -v p="$pin" '$0 == p || index($0, p ".") == 1' | tail -1)"
+      [[ -n "$version" ]] && keep="$keep$version "
+    else
+      odd_pins="$odd_pins $pin"
+    fi
+  done < <(node_pins)
+  [[ -n "$odd_pins" ]] && info "pins without a version number (the newest install stays for them):$odd_pins" >&2
+  for version in $installed; do
+    [[ "$keep" == *" $version "* ]] || echo "$version"
+  done
+}
+node_versions_clean() {
+  local version dir link base pid
+  dir="$(fnm_dir)"
+  while IFS= read -r version; do
+    [[ -z "$version" ]] && continue
+    if dry; then
+      [[ -n "$dir" ]] && estimate "$(path_kb "$dir/node-versions/v$version")"
+      run fnm uninstall "v$version"
+    else
+      run fnm uninstall "v$version" && ok "uninstalled Node $version"
+    fi
+  done < <(node_versions_plan)
+  # fnm leaves one symlink per shell and never removes it; the name starts with the shell's PID
+  local -a link_dirs=("${XDG_STATE_HOME:-$HOME/.local/state}/fnm_multishells" "$HOME/Library/Caches/fnm_multishells")
+  [[ -n "${FNM_MULTISHELL_PATH:-}" ]] && link_dirs+=("$(dirname "$FNM_MULTISHELL_PATH")")
+  local stale=0
+  while IFS= read -r base; do
+    [[ -d "$base" ]] || continue
+    for link in "$base"/*; do
+      [[ -L "$link" ]] || continue
+      pid="${link##*/}"
+      pid="${pid%%_*}"
+      ps -p "$pid" >/dev/null 2>&1 && continue
+      stale=$((stale + 1))
+      dry || rm -f -- "$link"
+    done
+  done < <(printf '%s\n' "${link_dirs[@]}" | sort -u)
+  if [[ "$stale" -gt 0 ]]; then
+    if dry; then info "would remove $stale stale fnm shell links"; else ok "removed $stale stale fnm shell links"; fi
+  fi
+}
+
+register_step playwright aggressive "Playwright: downloaded browser builds (re-download with playwright install)"
+playwright_dir() {
+  local dir
+  for dir in "${PLAYWRIGHT_BROWSERS_PATH:-}" "$HOME/Library/Caches/ms-playwright" "${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright"; do
+    [[ -n "$dir" && "$dir" != 0 && -d "$dir" ]] && echo "$dir" && return 0
+  done
+  return 1
+}
+playwright_available() { playwright_dir >/dev/null; }
+# Browser builds only; other folders there (such as saved browser profiles) stay
+playwright_clean() {
+  local item
+  for item in "$(playwright_dir)"/*; do
+    case "${item##*/}" in
+      chromium-* | chromium_headless_shell-* | chrome-* | firefox-* | webkit-* | ffmpeg-* | winldd-*) remove_path "$item" ;;
+    esac
+  done
+}
+
+#------------------------------------------------------------------------------
+# Config, custom steps, command line
+#------------------------------------------------------------------------------
+
+config_template() {
+  cat <<'EOF'
+# disk-cleanup settings. This file is sourced by bash: KEY=value, no spaces around =.
+
+# Folders that hold your git repos. Used by stale_artifacts, worktrees and node_versions.
+# Default: whichever of ~/projects ~/code ~/src ~/dev ~/Developer ~/workspace ~/repos ~/git exist.
+# PROJECT_ROOTS=("$HOME/projects" "$HOME/work")
+
+# A project is stale when it had no commit and no file change for this many days.
+# STALE_DAYS=30
+
+# Folder names stale_artifacts deletes from stale projects (space-separated).
+# ARTIFACT_NAMES="node_modules .next .nuxt .turbo .svelte-kit .parcel-cache"
+
+# Docker volumes the docker step deletes when no container uses them:
+# anonymous (default) | all (named ones too, e.g. local databases) | none
+# DOCKER_PRUNE_VOLUMES=anonymous
+
+# Steps to always skip, and aggressive steps to run without --all (comma-separated, see --list).
+# SKIP_STEPS="playwright"
+# EXTRA_STEPS="docker"
+
+# Your own steps go in steps.d/*.sh next to this file, for example steps.d/app-tmp.sh:
+#   register_step app_tmp safe "tmp/cache of ~/work/app"
+#   app_tmp_available() { [[ -d "$HOME/work/app/tmp/cache" ]]; }
+#   app_tmp_preview() { show_size "cache" "$HOME/work/app/tmp/cache"; }   # optional
+#   app_tmp_clean() { remove_path "$HOME/work/app/tmp/cache"; }
+# Helpers: run CMD... (printed instead of run in dry-run), remove_path PATH, show_size LABEL PATH,
+# has CMD, info/warn TEXT, dry (true in dry-run).
+EOF
+}
+
+usage() {
+  cat <<EOF
+Usage: disk-cleanup [options]
+
+Frees disk space taken by developer caches, Docker and stale project folders.
+Safe steps run by default; aggressive steps need --all, --only or EXTRA_STEPS and ask first.
+
+Options:
+  -n, --dry-run        Show what each step would remove; delete nothing
+  -a, --all            Also run the aggressive steps
+  -y, --yes            Don't ask before aggressive steps
+      --only a,b       Run only these steps (aggressive ones included)
+      --skip a,b       Skip these steps
+      --root DIR       Project folder to scan (repeatable; replaces PROJECT_ROOTS)
+      --stale-days N   Days without changes before a project counts as stale (default $STALE_DAYS)
+  -l, --list           List the steps and whether they apply on this machine
+  -v, --verbose        Show full tool output and every command
+      --init           Write a commented config to $CONFIG_FILE
+  -h, --help           Show this help
+      --version        Show the version
+
+Config: $CONFIG_FILE
+Custom steps: $STEPS_DIR/*.sh (disk-cleanup --init explains the format)
+
+Examples:
+  disk-cleanup --dry-run --all      # see everything it could free
+  disk-cleanup                      # clean the safe caches
+  disk-cleanup --only docker,worktrees
+EOF
+}
+
+load_config() {
+  local file
+  if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE" || die "could not load $CONFIG_FILE"
+  fi
+  if [[ -d "$STEPS_DIR" ]]; then
+    for file in "$STEPS_DIR"/*.sh; do
+      [[ -f "$file" ]] || continue
+      # shellcheck source=/dev/null
+      source "$file" || die "could not load $file"
+    done
+  fi
+}
+
+check_step_names() {
+  local name
+  for name in ${1//,/ }; do
+    in_list "$name" "${STEP_NAMES[*]}" || die "unknown step '$name' (see disk-cleanup --list)"
+  done
+}
+
+# True when the step runs with the current options
+step_selected() {
+  local name=$1 tier=$2
+  in_list "$name" "$SKIP_STEPS,$CLI_SKIP" && return 1
+  if [[ -n "$ONLY" ]]; then
+    in_list "$name" "$ONLY"
+    return
+  fi
+  [[ "$tier" == safe || "$ALL" == 1 ]] || in_list "$name" "$EXTRA_STEPS"
+}
+
+cmd_list() {
+  local i name state
+  local mole_on=0
+  step_selected mole safe && mole_available && mole_on=1
+  printf '%s%-16s %-11s %-14s %s%s\n' "$C_BOLD" "STEP" "TIER" "STATE" "DESCRIPTION" "$C_RESET"
+  for i in "${!STEP_NAMES[@]}"; do
+    name=${STEP_NAMES[$i]}
+    if ! step_available "$name"; then
+      state="not found"
+    elif [[ "${STEP_MOLE[$i]}" == 1 && "$mole_on" == 1 ]]; then
+      state="via mole"
+    elif step_selected "$name" "${STEP_TIERS[$i]}"; then
+      state="runs"
+    else
+      state="off"
+    fi
+    printf '%-16s %-11s %-14s %s\n' "$name" "${STEP_TIERS[$i]}" "$state" "${STEP_DESCS[$i]}"
+  done
+  printf '\n%s"off" steps run with --all or --only; "via mole" steps are left to mo clean.%s\n' "$C_COMMENT" "$C_RESET"
+}
+
+confirm() {
+  local answer
+  [[ "$YES" == 1 ]] && return 0
+  if [[ ! -t 0 ]]; then
+    warn "skipped: no terminal to ask (use --yes)"
+    return 1
+  fi
+  printf '  %s?%s %s [y/N] ' "$C_BLUE" "$C_RESET" "$1"
+  read -r answer
+  [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]]
+}
+
+run_steps() {
+  local i name tier mole_on=0 before after ran=0
+  step_selected mole safe && mole_available && mole_on=1
+  before="$(free_kb)"
+
+  if dry; then
+    printf '%sdisk-cleanup — dry run, nothing is deleted%s\n' "$C_BOLD" "$C_RESET"
+  else
+    printf '%sdisk-cleanup%s\n' "$C_BOLD" "$C_RESET"
+  fi
+  printf '%sFree space: %s%s\n' "$C_COMMENT" "$(human_kb "$before")" "$C_RESET"
+
+  for i in "${!STEP_NAMES[@]}"; do
+    name=${STEP_NAMES[$i]}
+    tier=${STEP_TIERS[$i]}
+    step_selected "$name" "$tier" || continue
+    if [[ "${STEP_MOLE[$i]}" == 1 && "$mole_on" == 1 ]]; then
+      [[ "$VERBOSE" == 1 ]] && printf '\n%s▸ %s: left to mole%s\n' "$C_COMMENT" "$name" "$C_RESET"
+      continue
+    fi
+    if ! step_available "$name"; then
+      [[ "$VERBOSE" == 1 ]] && printf '\n%s▸ %s: not found, skipped%s\n' "$C_COMMENT" "$name" "$C_RESET"
+      continue
+    fi
+    step_defines "$name" clean || die "step $name has no ${name}_clean function"
+    ran=$((ran + 1))
+    printf '\n%s▸ %s%s %s%s%s\n' "$C_BLUE$C_BOLD" "$name" "$C_RESET" "$C_COMMENT" "${STEP_DESCS[$i]}" "$C_RESET"
+
+    if dry; then
+      step_defines "$name" preview && "${name}_preview"
+      "${name}_clean" || FAILED_STEPS="$FAILED_STEPS $name"
+      continue
+    fi
+
+    if [[ "$tier" == aggressive ]]; then
+      DRY_RUN=1
+      step_defines "$name" preview && "${name}_preview"
+      "${name}_clean"
+      DRY_RUN=0
+      confirm "Run $name?" || continue
+    fi
+    if "${name}_clean"; then
+      ok "$name done"
+    else
+      warn "$name failed"
+      FAILED_STEPS="$FAILED_STEPS $name"
+    fi
+  done
+
+  printf '\n'
+  [[ "$ran" == 0 ]] && info "No step applies (see disk-cleanup --list)"
+  if dry; then
+    printf '%sCould free about %s%s %s(steps that report a size)%s\n' "$C_BOLD" "$(human_kb "$ESTIMATE_KB")" "$C_RESET" "$C_COMMENT" "$C_RESET"
+  else
+    after="$(free_kb)"
+    printf '%sFreed %s%s %s(free space %s → %s)%s\n' "$C_BOLD" "$(human_kb $((after > before ? after - before : 0)))" "$C_RESET" \
+      "$C_COMMENT" "$(human_kb "$before")" "$(human_kb "$after")" "$C_RESET"
+  fi
+  if [[ -n "$FAILED_STEPS" ]]; then
+    warn "failed:$FAILED_STEPS"
+    return 1
+  fi
+}
+
+main() {
+  local action=run
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n | --dry-run) DRY_RUN=1 ;;
+      -a | --all) ALL=1 ;;
+      -y | --yes) YES=1 ;;
+      -v | --verbose) VERBOSE=1 ;;
+      -l | --list) action=list ;;
+      --only)
+        [[ -n "${2:-}" ]] || die "--only needs a list of steps"
+        ONLY="${2//-/_}"
+        shift
+        ;;
+      --skip)
+        [[ -n "${2:-}" ]] || die "--skip needs a list of steps"
+        CLI_SKIP="${2//-/_}"
+        shift
+        ;;
+      --root)
+        [[ -d "${2:-}" ]] || die "--root: '${2:-}' is not a folder"
+        CLI_ROOTS+=("$2")
+        shift
+        ;;
+      --stale-days)
+        [[ "${2:-}" =~ ^[0-9]+$ ]] || die "--stale-days needs a number"
+        CLI_STALE_DAYS=$2
+        shift
+        ;;
+      --init) action=init ;;
+      -h | --help) action=help ;;
+      --version) action=version ;;
+      *)
+        usage >&2
+        die "unknown option: $1"
+        ;;
+    esac
+    shift
+  done
+
+  case "$action" in
+    help)
+      usage
+      return 0
+      ;;
+    version)
+      echo "disk-cleanup $VERSION"
+      return 0
+      ;;
+    init)
+      [[ -e "$CONFIG_FILE" ]] && die "$CONFIG_FILE already exists"
+      mkdir -p "$STEPS_DIR"
+      config_template >"$CONFIG_FILE"
+      printf 'Wrote %s\n' "$CONFIG_FILE"
+      return 0
+      ;;
+  esac
+
+  load_config
+  [[ ${#CLI_ROOTS[@]} -gt 0 ]] && PROJECT_ROOTS=("${CLI_ROOTS[@]}")
+  [[ -n "$CLI_STALE_DAYS" ]] && STALE_DAYS=$CLI_STALE_DAYS
+  check_step_names "$ONLY"
+  check_step_names "$CLI_SKIP"
+  check_step_names "$SKIP_STEPS"
+  check_step_names "$EXTRA_STEPS"
+
+  if [[ "$action" == list ]]; then
+    cmd_list
+    return 0
+  fi
+
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/disk-cleanup.XXXXXX")" || die "could not create a temp folder"
+  trap 'rm -rf "$WORK_DIR"' EXIT
+  run_steps
+}
+
+main "$@"

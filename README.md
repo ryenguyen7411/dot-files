@@ -148,6 +148,7 @@ dot-files/
 ├── tools/              # Standalone tools
 │   ├── tms             # Tmux session manager
 │   ├── remote-desktop  # Screen Sharing over Tailscale between Macs
+│   ├── disk-cleanup    # Free space from dev caches, Docker and stale projects
 │   └── jump-display.swift # Multi-monitor cursor teleport utility
 ├── tmux-sessions/      # Machine-specific tmux layouts
 │   ├── home/
@@ -253,6 +254,31 @@ remote-desktop status        # Tailscale, Screen Sharing and sleep state, plus o
 remote-desktop connect       # Open Screen Sharing to the only online Mac (or: connect <tailscale-name>)
 remote-desktop undo          # Turn Screen Sharing off and restore the previous sleep setting
 ```
+
+### disk-cleanup - Free Disk Space from Developer Clutter
+
+One self-contained bash script (macOS and Linux, bash 3.2+) that cleans what developer machines pile up. It detects what is installed and skips the rest: [Mole](https://github.com/tw93/Mole), Homebrew, npm, pnpm, Yarn, bun, uv, pip, Go, Cargo, Gradle, Xcode, Docker, fnm and Playwright. When Mole is installed, the caches it already handles are left to `mo clean`.
+
+- **Safe steps** (package caches that refill on their own) run by default.
+- **Aggressive steps** need `--all` or `--only`, show what they would remove and ask first: Docker data, `node_modules` and build caches in projects with no commit or file change for 30 days, git worktrees whose branch is merged or deleted on the remote (clean ones only), and fnm Node versions no `.nvmrc`, `.node-version` or `.tool-versions` pins.
+
+```bash
+disk-cleanup --dry-run --all       # Show everything it could free; delete nothing
+disk-cleanup                       # Clean the safe caches
+disk-cleanup --all                 # Also the aggressive steps, asking before each
+disk-cleanup --only docker,worktrees
+disk-cleanup --list                # Steps and whether they apply on this machine
+disk-cleanup --init                # Write ~/.config/disk-cleanup/config (project folders, stale days, ...)
+```
+
+Use it without the rest of these dotfiles:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ryenguyen7411/dot-files/master/tools/disk-cleanup -o ~/.local/bin/disk-cleanup
+chmod +x ~/.local/bin/disk-cleanup
+```
+
+Add your own steps as `~/.config/disk-cleanup/steps.d/*.sh`; `disk-cleanup --init` writes a config that shows the format.
 
 ### Raycast Script Commands
 

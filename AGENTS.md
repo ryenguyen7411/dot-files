@@ -83,6 +83,11 @@ Project-specific documentation and tooling config belong in **each application r
 - `tmux-ssh-passthrough`: Fills the `ssh_pending` key table so a single backtick goes to a nested tmux in ssh panes
   and a double backtick reaches the local tmux; called from `.tmux.conf.local` (installed to `~/.local/bin/tmux-ssh-passthrough`)
 - `remote-desktop`: Sets up macOS Screen Sharing over Tailscale (`setup`, `status`, `list`, `connect`, `autolock on|off`, `undo`); `setup` also installs a LaunchAgent that locks the Mac when the last Screen Sharing client disconnects; run `setup` on each Mac, then `connect` from the other (installed to `~/.local/bin/remote-desktop`)
+- `disk-cleanup`: Frees disk space from developer caches, Docker data, stale `node_modules`, merged git worktrees and
+  unused fnm Node versions; `--dry-run` shows what would go. Meant to be shared on its own, so it stays one bash 3.2
+  file with no personal paths: machine settings live in `~/.config/disk-cleanup/config`, extra cleanups in
+  `~/.config/disk-cleanup/steps.d/*.sh`. New built-in cleanups are `register_step` blocks inside the script; deletes
+  must go through `run` or `remove_path` so dry-run stays honest (installed to `~/.local/bin/disk-cleanup`)
 - `jump-display`: Teleports mouse cursor across connected monitors dynamically or via env overrides (installed to `~/.local/bin/jump-display`)
 - `link-router`: Cross-browser and multi-profile smart URL router based on domain rules (installed to `~/.local/bin/link-router`)
 
