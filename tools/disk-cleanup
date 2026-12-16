@@ -2,18 +2,20 @@
 #
 # disk-cleanup - free disk space taken by developer caches, Docker and stale project folders
 # - Finds what is installed (Mole, Homebrew, npm, pnpm, Yarn, bun, uv, pip, Go, Cargo, Gradle, Xcode,
-#   Docker, fnm, Playwright) and skips the rest; macOS and Linux, bash 3.2 or newer, one file
+#   VS Code-style editors, Docker, fnm, rustup, Playwright) and skips the rest; macOS and Linux,
+#   bash 3.2 or newer, one file
 # - Safe steps (caches that refill on their own) run by default. Aggressive steps (Docker data,
-#   stale node_modules, merged git worktrees, unused Node versions) need --all or --only, show what
-#   they would remove and ask first
-# - --dry-run shows what every step would remove and deletes nothing
+#   stale node_modules and venvs, old temp files, merged git worktrees, unused Node and Rust
+#   versions, Time Machine local snapshots) need --all or --only, show what they would remove and ask first
+# - --dry-run shows what every step would remove and deletes nothing; --report shows where the space goes
+# - Every run is logged to ~/.local/state/disk-cleanup/history.tsv (--history); --json for scripts
 # - Settings: ~/.config/disk-cleanup/config (`disk-cleanup --init` writes a commented one)
 # - Your own steps: ~/.config/disk-cleanup/steps.d/*.sh (see `disk-cleanup --help`)
 #
 
 set -o pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   C_RESET=$'\033[0m'
@@ -34,8 +36,12 @@ STEPS_DIR="$CONFIG_DIR/steps.d"
 # Defaults; the config file and the command line override them
 PROJECT_ROOTS=()
 STALE_DAYS=30
-ARTIFACT_NAMES="node_modules .next .nuxt .turbo .svelte-kit .parcel-cache"
+ARTIFACT_NAMES="node_modules .next .nuxt .turbo .svelte-kit .parcel-cache .venv coverage __pycache__ .pytest_cache .mypy_cache .ruff_cache"
 DOCKER_PRUNE_VOLUMES="anonymous"
+TMP_DAYS=3
+TMP_DIRS=()
+REPORT_TOP=20
+REPORT_MIN_MB=200
 SKIP_STEPS=""
 EXTRA_STEPS=""
 REPO_SEARCH_DEPTH=5
@@ -48,10 +54,16 @@ ONLY=""
 CLI_SKIP=""
 CLI_ROOTS=()
 CLI_STALE_DAYS=""
+JSON=0
+IF_FREE_BELOW=""
+REMOVE_QUIET=0
+HISTORY_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/disk-cleanup/history.tsv"
 
 ESTIMATE_KB=0
 FAILED_STEPS=""
+RAN_STEPS=""
 WORK_DIR=""
+JSON_STEPS=""
 
 #------------------------------------------------------------------------------
 # Output and helpers (also available to custom steps)
@@ -118,24 +130,53 @@ run() {
   "$@"
 }
 
-# Deletes a file or folder, or prints what it would delete in dry-run mode.
-# Refuses relative paths, $HOME itself and anything less than three levels deep.
+# remove_path PATH [size-in-KB]: deletes a file or folder, or prints what it would delete in dry-run
+# mode. Refuses relative paths, $HOME itself and anything less than three levels deep (two inside
+# /tmp and /var/tmp). REMOVE_QUIET=1 counts it without printing a line.
 remove_path() {
-  local path=${1%/} kb depth
+  local path=${1%/} kb=${2:-} depth min_depth=3
   [[ -e "$path" || -L "$path" ]] || return 0
   [[ "$path" == /* ]] || die "remove_path: refusing relative path '$path'"
+  case "$(dirname "$path")" in /tmp | /var/tmp) min_depth=2 ;; esac
   depth="$(printf '%s' "$path" | tr -cd '/' | wc -c | tr -d ' ')"
-  if [[ "$path" == "$HOME" || "$depth" -lt 3 ]]; then
+  if [[ "$path" == "$HOME" || "$depth" -lt "$min_depth" ]]; then
     die "remove_path: refusing to remove '$path'"
   fi
-  kb="$(path_kb "$path")"
+  [[ -n "$kb" ]] || kb="$(path_kb "$path")"
   if dry; then
-    printf '  %swould remove%s %s %s(%s)%s\n' "$C_YELLOW" "$C_RESET" "$path" "$C_COMMENT" "$(human_kb "$kb")" "$C_RESET"
+    [[ "$REMOVE_QUIET" == 1 ]] ||
+      printf '  %swould remove%s %s %s(%s)%s\n' "$C_YELLOW" "$C_RESET" "$path" "$C_COMMENT" "$(human_kb "$kb")" "$C_RESET"
     estimate "$kb"
     return 0
   fi
-  rm -rf -- "$path" && printf '  removed %s %s(%s)%s\n' "$path" "$C_COMMENT" "$(human_kb "$kb")" "$C_RESET"
+  rm -rf -- "$path" || return 1
+  [[ "$REMOVE_QUIET" == 1 ]] || printf '  removed %s %s(%s)%s\n' "$path" "$C_COMMENT" "$(human_kb "$kb")" "$C_RESET"
 }
+
+# Sizes many paths at once: reads NUL-separated paths, prints "KB<TAB>path" lines
+paths_kb() { xargs -0 -n 20 -P 8 du -sk 2>/dev/null; }
+
+# Prints at most LIMIT removals, then one summary line for the rest (all of them with --verbose).
+# Input: "KB<TAB>path" lines.
+remove_listed() {
+  local kb path shown=0 rest=0 rest_kb=0 limit=${1:-15}
+  [[ "$VERBOSE" == 1 ]] && limit=999999
+  while IFS=$'\t' read -r kb path; do
+    [[ -z "$path" ]] && continue
+    if [[ "$shown" -lt "$limit" ]]; then
+      remove_path "$path" "$kb"
+      shown=$((shown + 1))
+    else
+      REMOVE_QUIET=1 remove_path "$path" "$kb"
+      rest=$((rest + 1)) rest_kb=$((rest_kb + kb))
+    fi
+  done
+  if [[ "$rest" -gt 0 ]]; then
+    if dry; then info "... and $rest more ($(human_kb "$rest_kb"), --verbose lists them)"; else info "... and $rest more ($(human_kb "$rest_kb"))"; fi
+  fi
+}
+
+json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n\r\t'; }
 
 in_list() {
   local item=$1 list=",${2// /,},"
@@ -289,6 +330,41 @@ xcode_clean() {
   if xcrun simctl help >/dev/null 2>&1; then run xcrun simctl delete unavailable; fi
 }
 
+register_step editor_extensions safe "VS Code, Cursor, Windsurf, VSCodium: extension folders no profile uses"
+editor_extension_dirs() {
+  local dir
+  for dir in "$HOME/.vscode/extensions" "$HOME/.vscode-insiders/extensions" "$HOME/.cursor/extensions" \
+    "$HOME/.windsurf/extensions" "$HOME/.vscode-oss/extensions"; do
+    [[ -f "$dir/extensions.json" ]] && echo "$dir"
+  done
+}
+editor_extensions_available() { [[ -n "$(editor_extension_dirs)" ]]; }
+# The editor's extensions.json plus every profile's: a folder named in any of them stays
+editor_extension_manifests() {
+  local base
+  echo "$1/extensions.json"
+  for base in "$HOME/Library/Application Support" "${XDG_CONFIG_HOME:-$HOME/.config}"; do
+    find "$base/Code" "$base/Code - Insiders" "$base/Cursor" "$base/Windsurf" "$base/VSCodium" \
+      -path '*/User/profiles/*/extensions.json' 2>/dev/null
+  done
+}
+editor_extensions_clean() {
+  local dir item name manifest
+  local -a manifests
+  while IFS= read -r dir; do
+    manifests=()
+    while IFS= read -r manifest; do manifests+=("$manifest"); done < <(editor_extension_manifests "$dir")
+    for item in "$dir"/*/; do
+      item=${item%/}
+      name=${item##*/}
+      # Touched in the last day: an install or update may still be running
+      [[ -n "$(find "$item" -maxdepth 0 -mtime -1 2>/dev/null)" ]] && continue
+      grep -qF -e "\"$name\"" -e "/$name\"" -- "${manifests[@]}" 2>/dev/null && continue
+      remove_path "$item"
+    done
+  done < <(editor_extension_dirs)
+}
+
 #------------------------------------------------------------------------------
 # Built-in steps: aggressive (ask first, need --all or --only)
 #------------------------------------------------------------------------------
@@ -345,21 +421,27 @@ project_is_recent() {
   [[ -n "$last_commit" && "$last_commit" -gt "$cutoff" ]] && return 0
   local -a names=()
   while IFS= read -r arg; do names+=("$arg"); done < <(artifact_find_args)
-  [[ -n "$(find "$project" \( -name .git -o "${names[@]}" \) -prune -o -type f -mtime -"$STALE_DAYS" -print 2>/dev/null | head -1)" ]]
+  [[ -n "$(find "$project" \( -name .git -o "${names[@]}" \) -prune -o -type f -mtime -"$STALE_DAYS" -print -quit 2>/dev/null)" ]]
 }
 
-register_step stale_artifacts aggressive "node_modules and build caches in projects untouched for STALE_DAYS days"
+register_step stale_artifacts aggressive "node_modules, venvs and build caches in projects untouched for STALE_DAYS days"
 stale_artifacts_available() { [[ -n "$ARTIFACT_NAMES" && -n "$(project_roots)" ]]; }
 stale_artifacts_collect() {
   local list="$WORK_DIR/stale_artifacts" root dir project status cache="" arg
   [[ -f "$list" ]] && return 0
   local -a names=()
   while IFS= read -r arg; do names+=("$arg"); done < <(artifact_find_args)
-  : >"$list.tmp"
+  : >"$list.paths"
   while IFS= read -r root; do
-    info "scanning $root (stale = nothing changed for $STALE_DAYS days)..."
+    info "scanning $root (stale = no commit or file change for $STALE_DAYS days)..."
     while IFS= read -r -d '' dir; do
-      project="$(git -C "$(dirname "$dir")" rev-parse --show-toplevel 2>/dev/null || dirname "$dir")"
+      project="$(git -C "$(dirname "$dir")" rev-parse --show-toplevel 2>/dev/null)"
+      # Inside a git repo, only folders git ignores: a tracked folder named like a cache stays
+      if [[ -n "$project" ]]; then
+        git -C "$project" check-ignore -q -- "$dir" 2>/dev/null || continue
+      else
+        project="$(dirname "$dir")"
+      fi
       case "$cache" in
         *$'\n'"1 $project"$'\n'*) status=1 ;;
         *$'\n'"0 $project"$'\n'*) status=0 ;;
@@ -368,10 +450,10 @@ stale_artifacts_collect() {
           cache="$cache"$'\n'"$status $project"$'\n'
           ;;
       esac
-      [[ "$status" == 0 ]] && printf '%s\t%s\n' "$(path_kb "$dir")" "$dir" >>"$list.tmp"
+      [[ "$status" == 0 ]] && printf '%s\0' "$dir" >>"$list.paths"
     done < <(find "$root" -name .git -prune -o -type d \( "${names[@]}" \) -print0 -prune 2>/dev/null)
   done < <(project_roots)
-  sort -rn "$list.tmp" >"$list"
+  paths_kb <"$list.paths" | sort -rn >"$list"
 }
 stale_artifacts_preview() {
   local list="$WORK_DIR/stale_artifacts" count total
@@ -381,11 +463,8 @@ stale_artifacts_preview() {
   info "$count folders, $(human_kb "$total") in stale projects"
 }
 stale_artifacts_clean() {
-  local kb dir
   stale_artifacts_collect
-  while IFS=$'\t' read -r kb dir; do
-    remove_path "$dir"
-  done <"$WORK_DIR/stale_artifacts"
+  remove_listed 15 <"$WORK_DIR/stale_artifacts"
 }
 
 register_step worktrees aggressive "git worktrees whose branch is merged or deleted on the remote (clean ones only)"
@@ -468,17 +547,29 @@ fnm_dir() {
   done
   return 1
 }
-# Node versions pinned by .nvmrc, .node-version and .tool-versions files in the project roots
+# Version pin files (.nvmrc, .node-version, .tool-versions, rust-toolchain[.toml]) in the project roots,
+# found in one walk that the node_versions and rust steps share
+pin_files() {
+  local root
+  if [[ ! -f "$WORK_DIR/pin_files" ]]; then
+    while IFS= read -r root; do
+      find "$root" \( -name node_modules -o -name .git -o -name target -o -name .venv \) -prune -o -type f \
+        \( -name .nvmrc -o -name .node-version -o -name .tool-versions -o -name rust-toolchain -o -name rust-toolchain.toml \) \
+        -print0 2>/dev/null
+    done < <(project_roots) >"$WORK_DIR/pin_files"
+  fi
+  cat "$WORK_DIR/pin_files"
+}
+
+# Node versions pinned by .nvmrc, .node-version and .tool-versions files
 node_pins() {
-  local root file
-  while IFS= read -r root; do
-    while IFS= read -r -d '' file; do
-      case "$file" in
-        */.tool-versions) awk '$1 == "nodejs" || $1 == "node" { print $2 }' "$file" ;;
-        *) head -1 "$file" && echo ;;
-      esac
-    done < <(find "$root" \( -name node_modules -o -name .git \) -prune -o -type f \( -name .nvmrc -o -name .node-version -o -name .tool-versions \) -print0 2>/dev/null)
-  done < <(project_roots) | tr -d ' \r' | sed 's/^v//' | grep -v '^$' | sort -u
+  local file
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      */.tool-versions) awk '$1 == "nodejs" || $1 == "node" { print $2 }' "$file" ;;
+      */.nvmrc | */.node-version) head -1 "$file" && echo ;;
+    esac
+  done < <(pin_files) | tr -d ' \r' | sed 's/^v//' | grep -v '^$' | sort -u
 }
 node_versions_plan() {
   local installed default keep="" pin version newest odd_pins=""
@@ -551,23 +642,290 @@ playwright_clean() {
   done
 }
 
+register_step tmp aggressive "Temp files: your items in the temp folders, unchanged for TMP_DAYS days and not open"
+tmp_dirs() {
+  local dir
+  {
+    if [[ ${#TMP_DIRS[@]} -gt 0 ]]; then
+      printf '%s\n' "${TMP_DIRS[@]}"
+      exit 0
+    fi
+    is_macos && getconf DARWIN_USER_TEMP_DIR 2>/dev/null
+    echo "${TMPDIR:-/tmp}"
+    echo /tmp
+  } | while IFS= read -r dir; do
+    [[ -n "$dir" && -d "$dir" ]] && (cd "$dir" && pwd -P)
+  done | sort -u
+}
+tmp_available() { has lsof; }
+tmp_collect() {
+  local list="$WORK_DIR/tmp" dir uid
+  [[ -f "$list" ]] && return 0
+  uid="$(id -u)"
+  tmp_dirs >"$WORK_DIR/tmp_dirs"
+  info "checking which files running programs hold open..."
+  # Keep list: open files, plus anything changed in the last TMP_DAYS days, sockets and pipes
+  lsof -n -w -u "$uid" -Fn 2>/dev/null | sed -n 's/^n//p' >"$WORK_DIR/tmp_keep"
+  : >"$WORK_DIR/tmp_items"
+  while IFS= read -r dir; do
+    find "$dir" -mindepth 1 \( -mtime -"$TMP_DAYS" -o -type s -o -type p \) -print 2>/dev/null >>"$WORK_DIR/tmp_keep"
+    find "$dir" -mindepth 1 -maxdepth 1 -user "$uid" -print 2>/dev/null >>"$WORK_DIR/tmp_items"
+  done <"$WORK_DIR/tmp_dirs"
+  # A top-level item stays when anything on the keep list is it or lies inside it
+  awk -v dirs="$WORK_DIR/tmp_dirs" -v keep="$WORK_DIR/tmp_keep" '
+    BEGIN {
+      while ((getline d < dirs) > 0) dir[++n] = d
+      while ((getline p < keep) > 0)
+        for (i = 1; i <= n; i++)
+          if (substr(p, 1, length(dir[i]) + 1) == dir[i] "/") {
+            rest = substr(p, length(dir[i]) + 2); sub(/\/.*/, "", rest); held[dir[i] "/" rest] = 1
+          }
+    }
+    {
+      name = $0; sub(/.*\//, "", name)
+      if (name ~ /^(com\.apple\.|tmux-|ssh-|launchd|systemd-private-|\.s\.|disk-cleanup\.)/) next
+      if (name ~ /^(TemporaryItems|snap-private-tmp|\.ICE-unix|\.font-unix|\.X.*-unix|\.X.*-lock)$/) next
+      if (!($0 in held)) print
+    }' "$WORK_DIR/tmp_items" | tr '\n' '\0' | paths_kb | sort -rn >"$list"
+}
+tmp_preview() {
+  tmp_collect
+  info "folders: $(tmp_dirs | tr '\n' ' ')"
+  info "$(wc -l <"$WORK_DIR/tmp" | tr -d ' ') items older than $TMP_DAYS days, $(human_kb "$(awk -F'\t' '{ s += $1 } END { print s + 0 }' "$WORK_DIR/tmp")")"
+}
+tmp_clean() {
+  tmp_collect
+  remove_listed 15 <"$WORK_DIR/tmp"
+}
+
+register_step rust aggressive "rustup: toolchains no project pins (the default stays), plus download leftovers"
+rust_available() { has rustup; }
+rust_home() { echo "${RUSTUP_HOME:-$HOME/.rustup}"; }
+# Toolchains pinned by rust-toolchain and rust-toolchain.toml files
+rust_pins() {
+  local file
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      */rust-toolchain.toml) sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file" ;;
+      */rust-toolchain) head -1 "$file" && echo ;;
+    esac
+  done < <(pin_files) | tr -d ' \r' | grep -v '^$' | sort -u
+}
+rust_plan() {
+  local default toolchain pin keep pins
+  default="$(rustup default 2>/dev/null | awk '{ print $1 }')"
+  pins="$(rust_pins)"
+  while IFS= read -r toolchain; do
+    [[ -z "$toolchain" || "$toolchain" == "$default" ]] && continue
+    keep=0
+    while IFS= read -r pin; do
+      [[ -n "$pin" && ("$toolchain" == "$pin" || "$toolchain" == "$pin"-*) ]] && keep=1
+    done <<<"$pins"
+    [[ "$keep" == 1 ]] || echo "$toolchain"
+  done < <(rustup toolchain list 2>/dev/null | awk '{ print $1 }')
+}
+rust_clean() {
+  local toolchain item
+  while IFS= read -r toolchain; do
+    [[ -z "$toolchain" ]] && continue
+    dry && estimate "$(path_kb "$(rust_home)/toolchains/$toolchain")"
+    run rustup toolchain uninstall "$toolchain"
+  done < <(rust_plan)
+  for item in "$(rust_home)/downloads"/* "$(rust_home)/tmp"/*; do
+    remove_path "$item"
+  done
+}
+
+register_step timemachine aggressive "Time Machine local snapshots (macOS; system update snapshots are never touched)"
+tm_snapshots() { tmutil listlocalsnapshots / 2>/dev/null | sed -n 's/^com\.apple\.TimeMachine\.\([0-9-]*\)\.local$/\1/p'; }
+timemachine_available() { is_macos && has tmutil && [[ -n "$(tm_snapshots)" ]]; }
+timemachine_preview() {
+  info "$(tm_snapshots | wc -l | tr -d ' ') snapshots; macOS doesn't report their size, and frees them itself when space runs low"
+}
+timemachine_clean() {
+  local snapshot
+  while IFS= read -r snapshot; do
+    run sudo tmutil deletelocalsnapshots "$snapshot"
+  done < <(tm_snapshots)
+}
+
 #------------------------------------------------------------------------------
-# Config, custom steps, command line
+# Report: where the space goes, and known big spots no step deletes
+#------------------------------------------------------------------------------
+
+SPOT_LABELS=()
+SPOT_PATHS=()
+SPOT_ADVICE=()
+
+# register_spot "label" "path or glob" "what to do about it": listed by --report, never deleted
+register_spot() {
+  SPOT_LABELS+=("$1")
+  SPOT_PATHS+=("$2")
+  SPOT_ADVICE+=("$3")
+}
+
+register_spot "Claude desktop: Linux VM image" "$HOME/Library/Application Support/Claude/vm_bundles" \
+  "Used by Claude's sandboxed agent features; downloaded again when needed. Delete only with Claude quit"
+register_spot "Claude desktop: preview and web caches" "$HOME/Library/Application Support/Claude/Partitions" \
+  "Browser-pane caches; safe to delete with Claude quit"
+register_spot "Claude desktop: bundled Claude Code versions" "$HOME/Library/Application Support/Claude/claude-code" \
+  "One folder per version; older ones go once Claude restarts on the newest"
+register_spot "Claude desktop: downloaded update" "$HOME/Library/Caches/com.anthropic.claudefordesktop.ShipIt" \
+  "Update waiting to install; restart Claude to apply it"
+register_spot "Claude Code: session transcripts" "$HOME/.claude/projects" \
+  "Needed for --resume; deleted after cleanupPeriodDays (default 30) set in ~/.claude/settings.json"
+register_spot "Claude Code: installed CLI versions" "$HOME/.local/share/claude/versions" \
+  "Previous builds kept for rollback; the one ~/.local/bin/claude points to is in use"
+register_spot "iPhone and iPad backups" "$HOME/Library/Application Support/MobileSync/Backup" \
+  "Finder > your device > Manage Backups"
+register_spot "Telegram media" "$HOME/Library/Group Containers/*.ru.keepcoder.Telegram" \
+  "Telegram > Settings > Data and Storage > Storage Usage"
+register_spot "Mail attachments" "$HOME/Library/Containers/com.apple.mail/Data/Library/Mail Downloads" \
+  "Attachments you opened; safe to delete"
+register_spot "Xcode archives" "$HOME/Library/Developer/Xcode/Archives" "Xcode > Window > Organizer > Archives"
+register_spot "Xcode device symbols" "$HOME/Library/Developer/Xcode/iOS DeviceSupport" \
+  "One folder per iOS version you plugged in; old versions can go"
+register_spot "iOS simulators" "$HOME/Library/Developer/CoreSimulator" "xcrun simctl runtime list, then xcrun simctl runtime delete"
+register_spot "Android emulators" "$HOME/.android/avd" "Android Studio > Device Manager"
+register_spot "Android SDK" "$HOME/Library/Android/sdk" "Android Studio > SDK Manager: old platforms and system images"
+register_spot "Ollama models" "$HOME/.ollama/models" "ollama list, then ollama rm NAME"
+register_spot "Hugging Face models" "${XDG_CACHE_HOME:-$HOME/.cache}/huggingface" "huggingface-cli delete-cache"
+register_spot "OrbStack data" "$HOME/Library/Group Containers/*.dev.orbstack" "docker step, then OrbStack > Settings > Storage"
+register_spot "Docker Desktop data" "$HOME/Library/Containers/com.docker.docker" "docker step, then Docker Desktop > Settings > Resources"
+register_spot "Downloads" "$HOME/Downloads" "Sort by size; installers (.dmg, .pkg, .zip) can go once installed"
+register_spot "Trash" "$HOME/.Trash" "Empty the Trash"
+
+# Folders --report sizes: the children of these, plus the temp folder (mount points are left out,
+# e.g. ~/OrbStack shows the VM's files that its disk image already counts)
+report_candidates() {
+  local parent child mounts
+  mounts="$(mount | sed -n 's/^.* on \(.*\) (.*$/\1/p; s/^.* on \(.*\) type .*$/\1/p')"
+  for parent in "$HOME" "$HOME/Library" "$HOME/Library/Application Support" "$HOME/Library/Caches" \
+    "$HOME/Library/Containers" "$HOME/Library/Group Containers" "${XDG_CACHE_HOME:-$HOME/.cache}" \
+    "${XDG_DATA_HOME:-$HOME/.local/share}"; do
+    [[ -d "$parent" ]] || continue
+    for child in "$parent"/* "$parent"/.[!.]*; do
+      [[ -d "$child" && ! -L "$child" ]] || continue
+      printf '%s\n' "$mounts" | grep -qxF -- "$child" && continue
+      case "$child" in
+        "$HOME/Library" | "$HOME/Library/Application Support" | "$HOME/Library/Caches" | "$HOME/Library/Containers" | \
+          "$HOME/Library/Group Containers" | "${XDG_CACHE_HOME:-$HOME/.cache}" | "${XDG_DATA_HOME:-$HOME/.local/share}" | \
+          "$HOME/.local") continue ;;
+      esac
+      printf '%s\0' "$child"
+    done
+  done
+  is_macos && printf '%s\0' "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)"
+}
+
+cmd_report() {
+  local disk total used avail kb path i pattern min_kb=$((REPORT_MIN_MB * 1024)) first=1 tilde='~'
+  disk="$(df -Pk "$HOME" | awk 'NR == 2 { print $2, $3, $4 }')"
+  read -r total used avail <<<"$disk"
+  [[ "$JSON" == 1 ]] || {
+    printf '%sdisk-cleanup report%s\n' "$C_BOLD" "$C_RESET"
+    printf '%sDisk: %s used of %s, %s free%s\n' "$C_COMMENT" "$(human_kb "$used")" "$(human_kb "$total")" "$(human_kb "$avail")" "$C_RESET"
+    info "sizing folders (a minute or two on a full disk)..."
+  }
+  report_candidates | paths_kb | sort -rn | awk -v min="$min_kb" -v top="$REPORT_TOP" -F'\t' '$1 >= min && n++ < top' >"$WORK_DIR/biggest"
+
+  : >"$WORK_DIR/spots"
+  for i in "${!SPOT_LABELS[@]}"; do
+    pattern=${SPOT_PATHS[$i]}
+    while IFS= read -r path; do
+      [[ -e "$path" ]] || continue
+      kb="$(path_kb "$path")"
+      [[ "$kb" -ge 102400 ]] && printf '%s\t%s\t%s\t%s\n' "$kb" "$path" "${SPOT_LABELS[$i]}" "${SPOT_ADVICE[$i]}" >>"$WORK_DIR/spots"
+    done < <(compgen -G "$pattern")
+  done
+  sort -rn -o "$WORK_DIR/spots" "$WORK_DIR/spots"
+
+  if [[ "$JSON" == 1 ]]; then
+    printf '{"version":"%s","disk":{"total_kb":%s,"used_kb":%s,"free_kb":%s},"biggest":[' "$VERSION" "$total" "$used" "$avail"
+    while IFS=$'\t' read -r kb path; do
+      [[ "$first" == 1 ]] || printf ','
+      printf '{"path":"%s","kb":%s}' "$(json_escape "$path")" "$kb"
+      first=0
+    done <"$WORK_DIR/biggest"
+    printf '],"spots":['
+    first=1
+    while IFS=$'\t' read -r kb path label advice; do
+      [[ "$first" == 1 ]] || printf ','
+      printf '{"label":"%s","path":"%s","kb":%s,"advice":"%s"}' "$(json_escape "$label")" "$(json_escape "$path")" "$kb" "$(json_escape "$advice")"
+      first=0
+    done <"$WORK_DIR/spots"
+    printf ']}\n'
+    return 0
+  fi
+
+  printf '\n%s▸ Biggest folders%s %s(over %s MB, top %s)%s\n' "$C_BLUE$C_BOLD" "$C_RESET" "$C_COMMENT" "$REPORT_MIN_MB" "$REPORT_TOP" "$C_RESET"
+  while IFS=$'\t' read -r kb path; do
+    printf '  %9s  %s\n' "$(human_kb "$kb")" "${path/#$HOME/$tilde}"
+  done <"$WORK_DIR/biggest"
+  if [[ -s "$WORK_DIR/spots" ]]; then
+    printf '\n%s▸ Big spots no step deletes%s %s(over 100 MB)%s\n' "$C_BLUE$C_BOLD" "$C_RESET" "$C_COMMENT" "$C_RESET"
+    while IFS=$'\t' read -r kb path label advice; do
+      printf '  %9s  %s%s%s  %s%s%s\n' "$(human_kb "$kb")" "$C_BOLD" "$label" "$C_RESET" "$C_COMMENT" "${path/#$HOME/$tilde}" "$C_RESET"
+      printf '             %s\n' "$advice"
+    done <"$WORK_DIR/spots"
+  fi
+  printf '\n%sdisk-cleanup --dry-run --all shows what the steps can free.%s\n' "$C_COMMENT" "$C_RESET"
+}
+
+#------------------------------------------------------------------------------
+# History
+#------------------------------------------------------------------------------
+
+# history_log MODE FREE_BEFORE FREE_AFTER ESTIMATE STEPS FAILED
+history_log() {
+  mkdir -p "$(dirname "$HISTORY_FILE")" 2>/dev/null || return 0
+  [[ -s "$HISTORY_FILE" ]] || printf 'date\tmode\tfree_before_kb\tfree_after_kb\testimate_kb\tsteps\tfailed\n' >"$HISTORY_FILE"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$@" >>"$HISTORY_FILE"
+}
+
+cmd_history() {
+  if [[ ! -s "$HISTORY_FILE" ]]; then
+    echo "No runs logged yet ($HISTORY_FILE)"
+    return 0
+  fi
+  if [[ "$JSON" == 1 ]]; then
+    awk -F'\t' 'NR > 1 {
+      printf "%s{\"date\":\"%s\",\"mode\":\"%s\",\"free_before_kb\":%d,\"free_after_kb\":%d,\"estimate_kb\":%d,\"steps\":\"%s\",\"failed\":\"%s\"}", (n++ ? "," : "["), $1, $2, $3, $4, $5, $6, $7
+    } END { print (n ? "]" : "[]") }' "$HISTORY_FILE"
+    return 0
+  fi
+  printf '%s%-19s  %-8s  %10s  %10s  %10s  %s%s\n' "$C_BOLD" "DATE" "MODE" "FREE" "FREED" "ESTIMATE" "STEPS" "$C_RESET"
+  tail -n +2 "$HISTORY_FILE" | tail -20 | while IFS=$'\t' read -r date mode before after estimate steps failed; do
+    printf '%-19s  %-8s  %10s  %10s  %10s  %s%s\n' "$date" "$mode" "$(human_kb "$after")" \
+      "$(if [[ "$mode" == run ]]; then human_kb $((after > before ? after - before : 0)); else echo -; fi)" \
+      "$(if [[ "$mode" == dry-run ]]; then human_kb "$estimate"; else echo -; fi)" "${steps:--}" "${failed:+ (failed:$failed)}"
+  done
+  printf '\n%s%s%s\n' "$C_COMMENT" "$HISTORY_FILE" "$C_RESET"
+}
+
+#------------------------------------------------------------------------------
+# Config, command line, main loop
 #------------------------------------------------------------------------------
 
 config_template() {
   cat <<'EOF'
 # disk-cleanup settings. This file is sourced by bash: KEY=value, no spaces around =.
 
-# Folders that hold your git repos. Used by stale_artifacts, worktrees and node_versions.
+# Folders that hold your git repos. Used by stale_artifacts, worktrees, node_versions and rust.
 # Default: whichever of ~/projects ~/code ~/src ~/dev ~/Developer ~/workspace ~/repos ~/git exist.
 # PROJECT_ROOTS=("$HOME/projects" "$HOME/work")
 
 # A project is stale when it had no commit and no file change for this many days.
 # STALE_DAYS=30
 
-# Folder names stale_artifacts deletes from stale projects (space-separated).
-# ARTIFACT_NAMES="node_modules .next .nuxt .turbo .svelte-kit .parcel-cache"
+# Folder names stale_artifacts deletes from stale projects (space-separated). Inside a git repo only
+# folders git ignores are deleted, so a tracked folder with one of these names stays.
+# ARTIFACT_NAMES="node_modules .next .nuxt .turbo .svelte-kit .parcel-cache .venv coverage __pycache__ .pytest_cache .mypy_cache .ruff_cache"
+
+# The tmp step deletes your temp items unchanged for this many days and not open in a running program.
+# TMP_DAYS=3
+# Temp folders it looks in. Default: $TMPDIR and /tmp (on macOS also the per-user temp folder).
+# TMP_DIRS=("$TMPDIR")
 
 # Docker volumes the docker step deletes when no container uses them:
 # anonymous (default) | all (named ones too, e.g. local databases) | none
@@ -575,13 +933,18 @@ config_template() {
 
 # Steps to always skip, and aggressive steps to run without --all (comma-separated, see --list).
 # SKIP_STEPS="playwright"
-# EXTRA_STEPS="docker"
+# EXTRA_STEPS="docker,tmp"
 
-# Your own steps go in steps.d/*.sh next to this file, for example steps.d/app-tmp.sh:
+# --report: how many of the biggest folders to list, and the smallest size shown.
+# REPORT_TOP=20
+# REPORT_MIN_MB=200
+
+# Your own steps and report spots go in steps.d/*.sh next to this file, for example steps.d/app.sh:
 #   register_step app_tmp safe "tmp/cache of ~/work/app"
 #   app_tmp_available() { [[ -d "$HOME/work/app/tmp/cache" ]]; }
 #   app_tmp_preview() { show_size "cache" "$HOME/work/app/tmp/cache"; }   # optional
 #   app_tmp_clean() { remove_path "$HOME/work/app/tmp/cache"; }
+#   register_spot "Work VM disks" "$HOME/VMs" "Delete VMs you no longer need in UTM"   # --report only
 # Helpers: run CMD... (printed instead of run in dry-run), remove_path PATH, show_size LABEL PATH,
 # has CMD, info/warn TEXT, dry (true in dry-run).
 EOF
@@ -595,26 +958,32 @@ Frees disk space taken by developer caches, Docker and stale project folders.
 Safe steps run by default; aggressive steps need --all, --only or EXTRA_STEPS and ask first.
 
 Options:
-  -n, --dry-run        Show what each step would remove; delete nothing
-  -a, --all            Also run the aggressive steps
-  -y, --yes            Don't ask before aggressive steps
-      --only a,b       Run only these steps (aggressive ones included)
-      --skip a,b       Skip these steps
-      --root DIR       Project folder to scan (repeatable; replaces PROJECT_ROOTS)
-      --stale-days N   Days without changes before a project counts as stale (default $STALE_DAYS)
-  -l, --list           List the steps and whether they apply on this machine
-  -v, --verbose        Show full tool output and every command
-      --init           Write a commented config to $CONFIG_FILE
-  -h, --help           Show this help
-      --version        Show the version
+  -n, --dry-run          Show what each step would remove; delete nothing
+  -a, --all              Also run the aggressive steps
+  -y, --yes              Don't ask before aggressive steps
+      --only a,b         Run only these steps (aggressive ones included)
+      --skip a,b         Skip these steps
+      --root DIR         Project folder to scan (repeatable; replaces PROJECT_ROOTS)
+      --stale-days N     Days without changes before a project counts as stale (default $STALE_DAYS)
+      --if-free-below S  Do nothing unless free space is under S (e.g. 20G, 500M); for scheduled runs
+  -r, --report           Show the biggest folders and known big spots; delete nothing
+      --history          Show past runs (logged to $HISTORY_FILE)
+      --json             Machine-readable output (with a run, --report or --history)
+  -l, --list             List the steps and whether they apply on this machine
+  -v, --verbose          Show full tool output and every item
+      --init             Write a commented config to $CONFIG_FILE
+  -h, --help             Show this help
+      --version          Show the version
 
 Config: $CONFIG_FILE
 Custom steps: $STEPS_DIR/*.sh (disk-cleanup --init explains the format)
 
 Examples:
-  disk-cleanup --dry-run --all      # see everything it could free
-  disk-cleanup                      # clean the safe caches
+  disk-cleanup --report                       # where the space goes
+  disk-cleanup --dry-run --all                # everything the steps could free
+  disk-cleanup                                # clean the safe caches
   disk-cleanup --only docker,worktrees
+  disk-cleanup --if-free-below 20G --yes      # for cron or launchd: only when space is low
 EOF
 }
 
@@ -655,7 +1024,7 @@ cmd_list() {
   local i name state
   local mole_on=0
   step_selected mole safe && mole_available && mole_on=1
-  printf '%s%-16s %-11s %-14s %s%s\n' "$C_BOLD" "STEP" "TIER" "STATE" "DESCRIPTION" "$C_RESET"
+  printf '%s%-18s %-11s %-10s %s%s\n' "$C_BOLD" "STEP" "TIER" "STATE" "DESCRIPTION" "$C_RESET"
   for i in "${!STEP_NAMES[@]}"; do
     name=${STEP_NAMES[$i]}
     if ! step_available "$name"; then
@@ -667,7 +1036,7 @@ cmd_list() {
     else
       state="off"
     fi
-    printf '%-16s %-11s %-14s %s\n' "$name" "${STEP_TIERS[$i]}" "$state" "${STEP_DESCS[$i]}"
+    printf '%-18s %-11s %-10s %s\n' "$name" "${STEP_TIERS[$i]}" "$state" "${STEP_DESCS[$i]}"
   done
   printf '\n%s"off" steps run with --all or --only; "via mole" steps are left to mo clean.%s\n' "$C_COMMENT" "$C_RESET"
 }
@@ -675,8 +1044,8 @@ cmd_list() {
 confirm() {
   local answer
   [[ "$YES" == 1 ]] && return 0
-  if [[ ! -t 0 ]]; then
-    warn "skipped: no terminal to ask (use --yes)"
+  if [[ "$JSON" == 1 || ! -t 0 ]]; then
+    warn "skipped: nobody to ask (use --yes)"
     return 1
   fi
   printf '  %s?%s %s [y/N] ' "$C_BLUE" "$C_RESET" "$1"
@@ -684,8 +1053,15 @@ confirm() {
   [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]]
 }
 
+# json_step NAME TIER STATUS [ESTIMATE_KB]
+json_step() {
+  JSON_STEPS="$JSON_STEPS${JSON_STEPS:+,}$(printf '{"name":"%s","tier":"%s","status":"%s","estimate_kb":%s}' "$1" "$2" "$3" "${4:-0}")"
+}
+
 run_steps() {
-  local i name tier mole_on=0 before after ran=0
+  local i name tier mole_on=0 before after ran=0 step_start mode=run
+  dry && mode=dry-run
+  [[ "$JSON" == 1 ]] && exec 3>&1 1>/dev/null
   step_selected mole safe && mole_available && mole_on=1
   before="$(free_kb)"
 
@@ -699,22 +1075,34 @@ run_steps() {
   for i in "${!STEP_NAMES[@]}"; do
     name=${STEP_NAMES[$i]}
     tier=${STEP_TIERS[$i]}
-    step_selected "$name" "$tier" || continue
+    if ! step_selected "$name" "$tier"; then
+      json_step "$name" "$tier" off
+      continue
+    fi
     if [[ "${STEP_MOLE[$i]}" == 1 && "$mole_on" == 1 ]]; then
       [[ "$VERBOSE" == 1 ]] && printf '\n%s▸ %s: left to mole%s\n' "$C_COMMENT" "$name" "$C_RESET"
+      json_step "$name" "$tier" via_mole
       continue
     fi
     if ! step_available "$name"; then
       [[ "$VERBOSE" == 1 ]] && printf '\n%s▸ %s: not found, skipped%s\n' "$C_COMMENT" "$name" "$C_RESET"
+      json_step "$name" "$tier" not_found
       continue
     fi
     step_defines "$name" clean || die "step $name has no ${name}_clean function"
     ran=$((ran + 1))
     printf '\n%s▸ %s%s %s%s%s\n' "$C_BLUE$C_BOLD" "$name" "$C_RESET" "$C_COMMENT" "${STEP_DESCS[$i]}" "$C_RESET"
+    step_start=$ESTIMATE_KB
 
     if dry; then
       step_defines "$name" preview && "${name}_preview"
-      "${name}_clean" || FAILED_STEPS="$FAILED_STEPS $name"
+      if "${name}_clean"; then
+        json_step "$name" "$tier" would_run $((ESTIMATE_KB - step_start))
+        RAN_STEPS="$RAN_STEPS${RAN_STEPS:+,}$name"
+      else
+        json_step "$name" "$tier" failed $((ESTIMATE_KB - step_start))
+        FAILED_STEPS="$FAILED_STEPS${FAILED_STEPS:+,}$name"
+      fi
       continue
     fi
 
@@ -723,33 +1111,43 @@ run_steps() {
       step_defines "$name" preview && "${name}_preview"
       "${name}_clean"
       DRY_RUN=0
-      confirm "Run $name?" || continue
+      if ! confirm "Run $name?"; then
+        json_step "$name" "$tier" declined $((ESTIMATE_KB - step_start))
+        continue
+      fi
     fi
     if "${name}_clean"; then
       ok "$name done"
+      json_step "$name" "$tier" ran $((ESTIMATE_KB - step_start))
+      RAN_STEPS="$RAN_STEPS${RAN_STEPS:+,}$name"
     else
       warn "$name failed"
-      FAILED_STEPS="$FAILED_STEPS $name"
+      json_step "$name" "$tier" failed $((ESTIMATE_KB - step_start))
+      FAILED_STEPS="$FAILED_STEPS${FAILED_STEPS:+,}$name"
     fi
   done
 
+  after="$(free_kb)"
   printf '\n'
   [[ "$ran" == 0 ]] && info "No step applies (see disk-cleanup --list)"
   if dry; then
     printf '%sCould free about %s%s %s(steps that report a size)%s\n' "$C_BOLD" "$(human_kb "$ESTIMATE_KB")" "$C_RESET" "$C_COMMENT" "$C_RESET"
   else
-    after="$(free_kb)"
     printf '%sFreed %s%s %s(free space %s → %s)%s\n' "$C_BOLD" "$(human_kb $((after > before ? after - before : 0)))" "$C_RESET" \
       "$C_COMMENT" "$(human_kb "$before")" "$(human_kb "$after")" "$C_RESET"
   fi
-  if [[ -n "$FAILED_STEPS" ]]; then
-    warn "failed:$FAILED_STEPS"
-    return 1
+  [[ -n "$FAILED_STEPS" ]] && warn "failed: $FAILED_STEPS"
+  history_log "$mode" "$before" "$after" "$ESTIMATE_KB" "$RAN_STEPS" "$FAILED_STEPS"
+
+  if [[ "$JSON" == 1 ]]; then
+    printf '{"version":"%s","mode":"%s","free_before_kb":%s,"free_after_kb":%s,"freed_kb":%s,"estimate_kb":%s,"steps":[%s]}\n' \
+      "$VERSION" "$mode" "$before" "$after" $((after > before ? after - before : 0)) "$ESTIMATE_KB" "$JSON_STEPS" >&3
   fi
+  [[ -z "$FAILED_STEPS" ]]
 }
 
 main() {
-  local action=run
+  local action=run threshold free
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -n | --dry-run) DRY_RUN=1 ;;
@@ -757,6 +1155,9 @@ main() {
       -y | --yes) YES=1 ;;
       -v | --verbose) VERBOSE=1 ;;
       -l | --list) action=list ;;
+      -r | --report) action=report ;;
+      --history) action=history ;;
+      --json) JSON=1 ;;
       --only)
         [[ -n "${2:-}" ]] || die "--only needs a list of steps"
         ONLY="${2//-/_}"
@@ -775,6 +1176,11 @@ main() {
       --stale-days)
         [[ "${2:-}" =~ ^[0-9]+$ ]] || die "--stale-days needs a number"
         CLI_STALE_DAYS=$2
+        shift
+        ;;
+      --if-free-below)
+        [[ "${2:-}" =~ ^[0-9.]+[KkMmGgTt]?[Bb]?$ ]] || die "--if-free-below needs a size such as 20G or 500M"
+        IF_FREE_BELOW=$2
         shift
         ;;
       --init) action=init ;;
@@ -814,13 +1220,40 @@ main() {
   check_step_names "$SKIP_STEPS"
   check_step_names "$EXTRA_STEPS"
 
-  if [[ "$action" == list ]]; then
-    cmd_list
-    return 0
-  fi
+  case "$action" in
+    list)
+      cmd_list
+      return 0
+      ;;
+    history)
+      cmd_history
+      return 0
+      ;;
+  esac
 
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/disk-cleanup.XXXXXX")" || die "could not create a temp folder"
   trap 'rm -rf "$WORK_DIR"' EXIT
+
+  if [[ "$action" == report ]]; then
+    cmd_report
+    return 0
+  fi
+
+  if [[ -n "$IF_FREE_BELOW" ]]; then
+    # Bare numbers mean GB
+    [[ "$IF_FREE_BELOW" =~ ^[0-9.]+$ ]] && IF_FREE_BELOW="${IF_FREE_BELOW}G"
+    threshold="$(to_kb "$IF_FREE_BELOW")"
+    free="$(free_kb)"
+    if [[ "$free" -ge "$threshold" ]]; then
+      history_log skipped "$free" "$free" 0 "" ""
+      if [[ "$JSON" == 1 ]]; then
+        printf '{"version":"%s","mode":"skipped","free_before_kb":%s,"free_after_kb":%s,"threshold_kb":%s,"steps":[]}\n' "$VERSION" "$free" "$free" "$threshold"
+      else
+        printf 'Free space %s is above %s: nothing to do.\n' "$(human_kb "$free")" "$(human_kb "$threshold")"
+      fi
+      return 0
+    fi
+  fi
   run_steps
 }
 

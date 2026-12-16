@@ -257,18 +257,33 @@ remote-desktop undo          # Turn Screen Sharing off and restore the previous 
 
 ### disk-cleanup - Free Disk Space from Developer Clutter
 
-One self-contained bash script (macOS and Linux, bash 3.2+) that cleans what developer machines pile up. It detects what is installed and skips the rest: [Mole](https://github.com/tw93/Mole), Homebrew, npm, pnpm, Yarn, bun, uv, pip, Go, Cargo, Gradle, Xcode, Docker, fnm and Playwright. When Mole is installed, the caches it already handles are left to `mo clean`.
+One self-contained bash script (macOS and Linux, bash 3.2+) that cleans what developer machines pile up. It detects what is installed and skips the rest: [Mole](https://github.com/tw93/Mole), Homebrew, npm, pnpm, Yarn, bun, uv, pip, Go, Cargo, Gradle, Xcode, VS Code-style editors, Docker, fnm, rustup and Playwright. When Mole is installed, the caches it already handles are left to `mo clean`.
 
-- **Safe steps** (package caches that refill on their own) run by default.
-- **Aggressive steps** need `--all` or `--only`, show what they would remove and ask first: Docker data, `node_modules` and build caches in projects with no commit or file change for 30 days, git worktrees whose branch is merged or deleted on the remote (clean ones only), and fnm Node versions no `.nvmrc`, `.node-version` or `.tool-versions` pins.
+- **Safe steps** run by default: package caches that refill on their own, and editor extension folders no profile uses.
+- **Aggressive steps** need `--all` or `--only`, show what they would remove and ask first:
+  - Docker data (unused anonymous volumes by default; `DOCKER_PRUNE_VOLUMES=all` for named ones too)
+  - `node_modules`, `.venv`, `coverage`, `__pycache__` and build caches in projects with no commit or file change for 30 days. Inside a git repo, only folders git ignores
+  - Temp files unchanged for 3 days that no running program holds open
+  - Git worktrees with no uncommitted changes whose branch is merged or deleted on the remote
+  - fnm Node versions and rustup toolchains no `.nvmrc`, `.node-version`, `.tool-versions` or `rust-toolchain` file pins
+  - Time Machine local snapshots (system update snapshots are never touched)
 
 ```bash
-disk-cleanup --dry-run --all       # Show everything it could free; delete nothing
+disk-cleanup --report              # Biggest folders, plus big spots no step deletes (and what to do about them)
+disk-cleanup --dry-run --all       # Everything the steps could free; delete nothing
 disk-cleanup                       # Clean the safe caches
 disk-cleanup --all                 # Also the aggressive steps, asking before each
-disk-cleanup --only docker,worktrees
+disk-cleanup --only docker,tmp
+disk-cleanup --history             # Past runs: free space, freed, steps
 disk-cleanup --list                # Steps and whether they apply on this machine
 disk-cleanup --init                # Write ~/.config/disk-cleanup/config (project folders, stale days, ...)
+```
+
+`--json` gives machine-readable output for a run, `--report` or `--history`. Every run is logged to `~/.local/state/disk-cleanup/history.tsv`. For a scheduled run that only acts when space is low:
+
+```bash
+# crontab -e: every Monday at 10:00, clean when less than 20 GB is free
+0 10 * * 1 ~/.local/bin/disk-cleanup --if-free-below 20G --yes --all >/dev/null 2>&1
 ```
 
 Use it without the rest of these dotfiles:
@@ -278,7 +293,7 @@ curl -fsSL https://raw.githubusercontent.com/ryenguyen7411/dot-files/master/tool
 chmod +x ~/.local/bin/disk-cleanup
 ```
 
-Add your own steps as `~/.config/disk-cleanup/steps.d/*.sh`; `disk-cleanup --init` writes a config that shows the format.
+Add your own steps and report spots as `~/.config/disk-cleanup/steps.d/*.sh`; `disk-cleanup --init` writes a config that shows the format.
 
 ### Raycast Script Commands
 
