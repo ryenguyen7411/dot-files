@@ -82,7 +82,7 @@ Project-specific documentation and tooling config belong in **each application r
 - `tms`: Tmux session manager for project-based workflows (installed to `~/.local/bin/tms`)
 - `tmux-ssh-passthrough`: Fills the `ssh_pending` key table so a single backtick goes to a nested tmux in ssh panes
   and a double backtick reaches the local tmux; called from `.tmux.conf.local` (installed to `~/.local/bin/tmux-ssh-passthrough`)
-- `remote-desktop`: Sets up macOS Screen Sharing over Tailscale (`setup`, `status`, `list`, `connect`, `autolock on|off`, `undo`); `setup` also installs a LaunchAgent that locks the Mac when the last Screen Sharing client disconnects; run `setup` on each Mac, then `connect` from the other (installed to `~/.local/bin/remote-desktop`)
+- `remote-desktop`: Sets up macOS Screen Sharing over Tailscale (`setup`, `status`, `list`, `connect`, `autolock on|off`, `undo`); `setup` also installs a LaunchAgent that locks the Mac when the last Screen Sharing client disconnects and drops a client after 10 min without input (`REMOTE_DESKTOP_IDLE_MINUTES`); run `setup` on each Mac, then `connect` from the other (installed to `~/.local/bin/remote-desktop`)
 - `disk-cleanup`: Frees disk space from developer caches, Docker data, stale `node_modules` and venvs, old temp files,
   merged git worktrees and unused Node/Rust versions; `--dry-run` shows what would go, `--report` where the space goes,
   `--history` past runs (`~/.local/state/disk-cleanup/history.tsv`), `--json` for scripts. Meant to be shared on its own, so it stays one bash 3.2

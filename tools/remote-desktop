@@ -44,8 +44,9 @@ Commands:
   list             List the other Macs on your tailnet
   connect [name] [-u user]  Open Screen Sharing to a Mac on your tailnet (name optional if only one is online;
                    the login user is remembered in ~/.config/remote-desktop/users)
-  autolock on|off  Lock this Mac when the last remote Screen Sharing client disconnects (LaunchAgent;
-                   `setup` turns it on, `undo` turns it off)
+  autolock on|off  Lock this Mac when the last remote Screen Sharing client disconnects, and drop a client
+                   that has been idle for 10 min (LaunchAgent; `setup` turns it on, `undo` turns it off;
+                   change the limit with REMOTE_DESKTOP_IDLE_MINUTES, 0 = never)
   undo             Disable Screen Sharing and restore the previous AC sleep setting (sudo)
 
 Run `setup` on both Macs, then `connect` from either one.
@@ -108,6 +109,8 @@ AUTOLOCK_PLIST="$HOME/Library/LaunchAgents/$AUTOLOCK_LABEL.plist"
 AUTOLOCK_POLL_SECONDS=5
 # Consecutive empty polls before locking, so a quick reconnect does not lock the Mac
 AUTOLOCK_GRACE_POLLS=2
+# Drop a remote client that has not touched the keyboard or mouse for this many minutes (0 = never)
+IDLE_DISCONNECT_MINUTES="${REMOTE_DESKTOP_IDLE_MINUTES:-10}"
 
 # Number of established Screen Sharing connections (local port 5900)
 screen_sharing_clients() {
@@ -115,17 +118,41 @@ screen_sharing_clients() {
     awk -v port="$SCREEN_SHARING_PORT" '$6 == "ESTABLISHED" && $4 ~ ("\\." port "$") { count++ } END { print count + 0 }'
 }
 
-# Runs in a LaunchAgent: locks the Mac once the last remote client disconnects.
+# Seconds since the last keyboard or mouse input; input sent by a Screen Sharing client counts too
+hid_idle_seconds() {
+  ioreg -c IOHIDSystem | awk '/"HIDIdleTime"/ { print int($NF / 1000000000); exit }'
+}
+
+# Ends the remote session by stopping this user's Screen Sharing agent (launchd restarts it on demand)
+drop_remote_clients() {
+  pkill -x ScreensharingAgent || true
+}
+
+# Runs in a LaunchAgent: drops a remote client after IDLE_DISCONNECT_MINUTES without input, and locks the
+# Mac once the last remote client disconnects.
 # "pmset displaysleepnow" forces the display off even while caffeinate holds a display assertion;
 # the lock itself comes from "Require password: Immediately" in System Settings > Lock Screen.
 cmd_watch() {
   require_macos
-  local previous=0 current empty_polls=0
+  local previous=0 current empty_polls=0 idle dropped=false
+  local idle_limit=$((IDLE_DISCONNECT_MINUTES * 60))
   while true; do
     current="$(screen_sharing_clients || echo 0)"
     if [[ "$current" -gt 0 ]]; then
       previous="$current"
       empty_polls=0
+      if [[ "$idle_limit" -gt 0 ]]; then
+        idle="$(hid_idle_seconds || echo 0)"
+        if [[ "${idle:-0}" -ge "$idle_limit" ]]; then
+          if [[ "$dropped" == false ]]; then
+            printf '%s dropping remote client after %ss idle\n' "$(date '+%F %T')" "$idle"
+            dropped=true
+          fi
+          drop_remote_clients
+        else
+          dropped=false
+        fi
+      fi
     elif [[ "$previous" -gt 0 ]]; then
       empty_polls=$((empty_polls + 1))
       if [[ "$empty_polls" -ge "$AUTOLOCK_GRACE_POLLS" ]]; then
@@ -133,6 +160,7 @@ cmd_watch() {
         printf '%s locked after remote disconnect\n' "$(date '+%F %T')"
         previous=0
         empty_polls=0
+        dropped=false
       fi
     fi
     sleep "$AUTOLOCK_POLL_SECONDS"
