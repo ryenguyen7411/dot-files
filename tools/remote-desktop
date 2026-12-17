@@ -120,7 +120,8 @@ screen_sharing_clients() {
 
 # Seconds since the last keyboard or mouse input; input sent by a Screen Sharing client counts too
 hid_idle_seconds() {
-  ioreg -c IOHIDSystem | awk '/"HIDIdleTime"/ { print int($NF / 1000000000); exit }'
+  # No early awk exit: it would break the pipe and, with pipefail, make callers' "|| echo 0" append a second line
+  ioreg -c IOHIDSystem | awk '/"HIDIdleTime"/ && !seen { print int($NF / 1000000000); seen = 1 }'
 }
 
 # Ends the remote session by stopping this user's Screen Sharing agent (launchd restarts it on demand)
