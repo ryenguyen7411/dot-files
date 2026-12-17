@@ -126,7 +126,13 @@ hid_idle_seconds() {
 
 # Ends the remote session by stopping this user's Screen Sharing agent (launchd restarts it on demand)
 drop_remote_clients() {
-  pkill -x ScreensharingAgent || true
+  printf '%s screen sharing processes:\n' "$(date '+%F %T')"
+  ps -axo user,pid,comm | grep -i screensharing | grep -v grep || true
+  if pkill -x ScreensharingAgent; then
+    printf 'killed ScreensharingAgent\n'
+  else
+    printf 'no ScreensharingAgent process to kill\n'
+  fi
 }
 
 # Runs in a LaunchAgent: drops a remote client after IDLE_DISCONNECT_MINUTES without input, and locks the
@@ -147,9 +153,11 @@ cmd_watch() {
         if [[ "${idle:-0}" -ge "$idle_limit" ]]; then
           if [[ "$dropped" == false ]]; then
             printf '%s dropping remote client after %ss idle\n' "$(date '+%F %T')" "$idle"
+            drop_remote_clients
+            sleep 3
+            printf 'clients still connected: %s\n' "$(screen_sharing_clients || echo 0)"
             dropped=true
           fi
-          drop_remote_clients
         else
           dropped=false
         fi
