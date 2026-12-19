@@ -119,10 +119,17 @@ AUTOLOCK_GRACE_POLLS=2
 # Drop remote clients that have not touched the keyboard or mouse for this many minutes (0 = never)
 IDLE_DISCONNECT_MINUTES="${REMOTE_DESKTOP_IDLE_MINUTES:-10}"
 
-# Number of established Screen Sharing connections (local port 5900)
+# Established TCP connections involving port 5900, one "local->remote" line per socket.
+# lsof, not netstat: on recent macOS netstat run from an ad-hoc signed bash (Homebrew's) lists no connections.
+# As root it sees every process; as a user only that user's (enough for the Screen Sharing viewer).
+screen_sharing_sockets() {
+  { lsof -nP -iTCP:"$SCREEN_SHARING_PORT" -sTCP:ESTABLISHED -Fn 2>/dev/null || true; } |
+    sed -n 's/^n//p' | sed -e 's/\[::ffff:\([0-9.]*\)\]/\1/g' | sort -u
+}
+
+# Number of established Screen Sharing connections to this Mac (local port 5900)
 screen_sharing_clients() {
-  netstat -an -p tcp 2>/dev/null |
-    awk -v port="$SCREEN_SHARING_PORT" '$6 == "ESTABLISHED" && $4 ~ ("\\." port "$") { count++ } END { print count + 0 }'
+  screen_sharing_sockets | awk -v port=":$SCREEN_SHARING_PORT->" 'index($0, port) { count++ } END { print count + 0 }'
 }
 
 # Seconds since the last keyboard or mouse input; input sent by a Screen Sharing client counts too
@@ -401,14 +408,12 @@ VIEWER_LOG="$STATE_DIR/viewer.log"
 
 # Established Screen Sharing connections from this Mac to the given IP
 viewer_connections() {
-  netstat -an -p tcp 2>/dev/null |
-    awk -v remote="$1.$SCREEN_SHARING_PORT" '$6 == "ESTABLISHED" && $5 == remote { count++ } END { print count + 0 }'
+  screen_sharing_sockets | awk -v remote="->$1:$SCREEN_SHARING_PORT" 'substr($0, length($0) - length(remote) + 1) == remote { count++ } END { print count + 0 }'
 }
 
 # Established Screen Sharing connections from this Mac to any Mac
 all_viewer_connections() {
-  netstat -an -p tcp 2>/dev/null |
-    awk -v port="$SCREEN_SHARING_PORT" '$6 == "ESTABLISHED" && $5 ~ ("\\." port "$") { count++ } END { print count + 0 }'
+  screen_sharing_sockets | awk -v port=":$SCREEN_SHARING_PORT" 'index($0, "->") && substr($0, length($0) - length(port) + 1) == port && !index($0, port "->") { count++ } END { print count + 0 }'
 }
 
 quit_screen_sharing_app() {
