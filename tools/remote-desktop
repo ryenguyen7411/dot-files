@@ -43,12 +43,14 @@ Commands:
   status           Show Tailscale, Screen Sharing and sleep state
   list             List the other Macs on your tailnet
   connect [name] [-u user]  Open Screen Sharing to a Mac on your tailnet (name optional if only one is online;
-                   the login user is remembered in ~/.config/remote-desktop/users). Screen Sharing quits
-                   when that session ends, so a window dropped for idling cannot reconnect by itself
+                   the login user is remembered in ~/.config/remote-desktop/users)
   autolock on|off  Lock this Mac when the last remote Screen Sharing client disconnects, and end remote
                    sessions after 10 min without input (root LaunchDaemon, sudo; `setup` turns it on,
                    `undo` turns it off). Set the limit when turning it on:
                    REMOTE_DESKTOP_IDLE_MINUTES=30 remote-desktop autolock on (0 = never)
+  viewer on|off    Quit Screen Sharing on this Mac once your last session ends, however it was opened, so a
+                   window dropped for idling cannot reconnect by itself (LaunchAgent; `setup` and `connect`
+                   turn it on, `undo` turns it off)
   undo             Disable Screen Sharing and restore the previous AC sleep setting (sudo)
 
 Run `setup` on both Macs, then `connect` from either one.
@@ -340,6 +342,13 @@ cmd_status() {
     warn "Lock Screen delay is not 'Immediately': the display turns off but the Mac stays unlocked"
   fi
 
+  printf "\n${C_BOLD}Viewer (sessions from this Mac)${C_RESET}\n"
+  if viewer_loaded; then
+    ok "Screen Sharing quits when your last session ends ($(all_viewer_connections) open now, log: $VIEWER_LOG)"
+  else
+    warn "not running: a dropped window can reconnect by itself (run: remote-desktop viewer on)"
+  fi
+
   printf "\n${C_BOLD}Other Macs on your tailnet${C_RESET}\n"
   cmd_list
 }
@@ -394,6 +403,7 @@ cmd_setup() {
   open "x-apple.systempreferences:com.apple.Sharing-Settings.extension" 2>/dev/null || true
 
   cmd_autolock_install
+  cmd_viewer_install
 
   info "Nothing is exposed beyond the Tailscale tunnel and your Mac login."
   info "On a laptop, keep it plugged in with the lid open, or use clamshell mode with a display."
@@ -401,10 +411,12 @@ cmd_setup() {
   info "Connect from the other Mac with: remote-desktop connect"
 }
 
-VIEWER_POLL_SECONDS=5
-# How long to wait for the session to come up (login prompt included) before giving up
-VIEWER_CONNECT_TIMEOUT_SECONDS=600
+VIEWER_LABEL="com.colorye.remote-desktop-viewer"
+VIEWER_PLIST="$HOME/Library/LaunchAgents/$VIEWER_LABEL.plist"
 VIEWER_LOG="$STATE_DIR/viewer.log"
+VIEWER_POLL_SECONDS=5
+# Consecutive polls without a session before quitting, so a short network blip does not close the window
+VIEWER_GRACE_POLLS=2
 
 # Established Screen Sharing connections from this Mac to the given IP
 viewer_connections() {
@@ -416,50 +428,82 @@ all_viewer_connections() {
   screen_sharing_sockets | awk -v port=":$SCREEN_SHARING_PORT" 'index($0, "->") && substr($0, length($0) - length(port) + 1) == port && !index($0, port "->") { count++ } END { print count + 0 }'
 }
 
+screen_sharing_app_running() {
+  pgrep -x "Screen Sharing" >/dev/null 2>&1
+}
+
+# A normal quit (not a kill), so macOS does not reopen the window and reconnect on the next launch
 quit_screen_sharing_app() {
-  osascript -e 'tell application "Screen Sharing" to quit' >/dev/null 2>&1 || true
+  osascript -e 'tell application "Screen Sharing" to quit' 2>&1
 }
 
-# Started in the background by `connect`: once the session to <ip> is up and then ends (the other Mac dropped an
-# idle session, or the window was closed), quit Screen Sharing so the open window cannot silently reconnect.
-cmd_close_on_drop() {
-  local ip="$1" waited=0 gone_polls=0
-  [[ -n "$ip" ]] || die "Usage: remote-desktop close-on-drop <tailscale-ip>"
-  while [[ "$(viewer_connections "$ip")" -eq 0 ]]; do
-    if [[ "$waited" -ge "$VIEWER_CONNECT_TIMEOUT_SECONDS" ]]; then
-      log_line "$ip: no session after ${waited}s, not watching"
-      return 0
-    fi
-    sleep "$VIEWER_POLL_SECONDS"
-    waited=$((waited + VIEWER_POLL_SECONDS))
-  done
-  log_line "$ip: session up, watching"
+# Runs in a LaunchAgent on the viewing Mac: once every Screen Sharing session from this Mac has ended (the other
+# Mac dropped an idle session, or the window was closed), quit Screen Sharing so an open window cannot silently
+# reconnect with the saved password. Covers sessions opened any way: `connect`, the app, Finder, vnc:// links.
+cmd_viewer_watch() {
+  require_macos
+  local had_session=false current gone_polls=0 output
+  log_line "watching Screen Sharing sessions from this Mac"
   while true; do
-    sleep "$VIEWER_POLL_SECONDS"
-    if [[ "$(viewer_connections "$ip")" -gt 0 ]]; then
+    current="$(all_viewer_connections)"
+    if [[ "$current" -gt 0 ]]; then
+      [[ "$had_session" == true ]] || log_line "$current session(s) up"
+      had_session=true
       gone_polls=0
-      continue
+    elif [[ "$had_session" == true ]]; then
+      gone_polls=$((gone_polls + 1))
+      if [[ "$gone_polls" -ge "$VIEWER_GRACE_POLLS" ]]; then
+        if ! screen_sharing_app_running; then
+          log_line "sessions ended, Screen Sharing already closed"
+        elif output="$(quit_screen_sharing_app)"; then
+          log_line "sessions ended, quit Screen Sharing"
+        else
+          log_line "sessions ended, could not quit Screen Sharing: $output"
+          log_line "allow it in System Settings > Privacy & Security > Automation"
+        fi
+        had_session=false
+        gone_polls=0
+      fi
     fi
-    gone_polls=$((gone_polls + 1))
-    # Two empty polls in a row, so a short network blip does not close the window
-    [[ "$gone_polls" -ge 2 ]] || continue
-    if [[ "$(all_viewer_connections)" -gt 0 ]]; then
-      log_line "$ip: session ended; another Screen Sharing session is open, leaving the app running"
-    else
-      quit_screen_sharing_app
-      log_line "$ip: session ended, quit Screen Sharing"
-    fi
-    return 0
+    sleep "$VIEWER_POLL_SECONDS"
   done
 }
 
-# One background watcher per Mac: a second `connect` to the same Mac reuses the running one
-start_close_on_drop() {
-  local ip="$1"
-  pgrep -f "remote-desktop close-on-drop $ip\$" >/dev/null 2>&1 && return 0
-  mkdir -p "$STATE_DIR"
-  nohup "$(realpath "$0")" close-on-drop "$ip" >>"$VIEWER_LOG" 2>&1 </dev/null &
-  disown
+viewer_loaded() {
+  launchctl print "gui/$(id -u)/$VIEWER_LABEL" >/dev/null 2>&1
+}
+
+cmd_viewer_install() {
+  require_macos
+  mkdir -p "$STATE_DIR" "$(dirname "$VIEWER_PLIST")"
+  # /bin/bash, not the PATH bash: on recent macOS Homebrew's ad-hoc signed bash also trips privacy checks
+  cat >"$VIEWER_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$VIEWER_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$(realpath "$0")</string><string>viewer-watch</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$VIEWER_LOG</string>
+  <key>StandardErrorPath</key><string>$VIEWER_LOG</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$VIEWER_LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$VIEWER_PLIST"
+  ok "Screen Sharing quits when your last session ends, however it was opened (LaunchAgent $VIEWER_LABEL)"
+  info "The first time, macOS may ask to let bash control Screen Sharing: allow it."
+}
+
+cmd_viewer_remove() {
+  launchctl bootout "gui/$(id -u)/$VIEWER_LABEL" 2>/dev/null || true
+  rm -f "$VIEWER_PLIST"
+  ok "Screen Sharing is no longer closed when sessions end"
 }
 
 # Login user remembered for a Mac: ~/.config/remote-desktop/users holds one "tailscale-name=user" per line
@@ -540,9 +584,8 @@ cmd_connect() {
   [[ -n "$user" ]] && target="vnc://$user@$match_name"
   ok "Opening Screen Sharing to $match_name ($match_ip)"
   [[ -n "$user" ]] || info "Tip: remote-desktop connect $match_name -u <login user> remembers the user name"
+  viewer_loaded || cmd_viewer_install
   open "$target"
-  start_close_on_drop "$match_ip"
-  info "Screen Sharing quits when the session ends, so an idle drop cannot silently reconnect."
 }
 
 cmd_undo() {
@@ -551,6 +594,7 @@ cmd_undo() {
   sudo -v
 
   cmd_autolock_remove
+  cmd_viewer_remove
   sudo launchctl bootout "$SCREEN_SHARING_SERVICE" 2>/dev/null || true
   sudo launchctl disable "$SCREEN_SHARING_SERVICE"
   ok "Screen Sharing is off"
@@ -581,7 +625,14 @@ case "${1:-}" in
     ;;
   undo) cmd_undo ;;
   watch) cmd_watch ;;
-  close-on-drop) cmd_close_on_drop "${2:-}" ;;
+  viewer-watch) cmd_viewer_watch ;;
+  viewer)
+    case "${2:-}" in
+      on) cmd_viewer_install ;;
+      off) cmd_viewer_remove ;;
+      *) die "Usage: remote-desktop viewer on|off" ;;
+    esac
+    ;;
   autolock)
     case "${2:-}" in
       on) cmd_autolock_install ;;
