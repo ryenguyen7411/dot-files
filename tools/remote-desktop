@@ -44,9 +44,10 @@ Commands:
   list             List the other Macs on your tailnet
   connect [name] [-u user]  Open Screen Sharing to a Mac on your tailnet (name optional if only one is online;
                    the login user is remembered in ~/.config/remote-desktop/users)
-  autolock on|off  Lock this Mac when the last remote Screen Sharing client disconnects, and drop a client
-                   that has been idle for 10 min (LaunchAgent; `setup` turns it on, `undo` turns it off;
-                   change the limit with REMOTE_DESKTOP_IDLE_MINUTES, 0 = never)
+  autolock on|off  Lock this Mac when the last remote Screen Sharing client disconnects, and end remote
+                   sessions after 10 min without input (root LaunchDaemon, sudo; `setup` turns it on,
+                   `undo` turns it off). Set the limit when turning it on:
+                   REMOTE_DESKTOP_IDLE_MINUTES=30 remote-desktop autolock on (0 = never)
   undo             Disable Screen Sharing and restore the previous AC sleep setting (sudo)
 
 Run `setup` on both Macs, then `connect` from either one.
@@ -105,11 +106,16 @@ ac_sleep_minutes() {
 
 SCREEN_SHARING_PORT=5900
 AUTOLOCK_LABEL="com.colorye.remote-desktop-autolock"
-AUTOLOCK_PLIST="$HOME/Library/LaunchAgents/$AUTOLOCK_LABEL.plist"
+# The watcher runs as root, so it runs from a root-owned copy: a root job must never run a file this user can edit
+AUTOLOCK_PLIST="/Library/LaunchDaemons/$AUTOLOCK_LABEL.plist"
+AUTOLOCK_BIN="/usr/local/libexec/remote-desktop-autolock"
+AUTOLOCK_LOG="/var/log/remote-desktop-autolock.log"
+# Earlier versions ran the watcher as a user LaunchAgent, which cannot end a session
+LEGACY_AUTOLOCK_PLIST="$HOME/Library/LaunchAgents/$AUTOLOCK_LABEL.plist"
 AUTOLOCK_POLL_SECONDS=5
 # Consecutive empty polls before locking, so a quick reconnect does not lock the Mac
 AUTOLOCK_GRACE_POLLS=2
-# Drop a remote client that has not touched the keyboard or mouse for this many minutes (0 = never)
+# Drop remote clients that have not touched the keyboard or mouse for this many minutes (0 = never)
 IDLE_DISCONNECT_MINUTES="${REMOTE_DESKTOP_IDLE_MINUTES:-10}"
 
 # Number of established Screen Sharing connections (local port 5900)
@@ -124,52 +130,65 @@ hid_idle_seconds() {
   ioreg -c IOHIDSystem | awk '/"HIDIdleTime"/ && !seen { print int($NF / 1000000000); seen = 1 }'
 }
 
-# Ends the remote session by stopping this user's Screen Sharing agent (launchd restarts it on demand)
-drop_remote_clients() {
-  printf '%s screen sharing processes:\n' "$(date '+%F %T')"
-  ps -axo user,pid,comm | grep -i screensharing | grep -v grep || true
-  if pkill -x ScreensharingAgent; then
-    printf 'killed ScreensharingAgent\n'
-  else
-    printf 'no ScreensharingAgent process to kill\n'
-  fi
+log_line() {
+  printf '%s %s\n' "$(date '+%F %T')" "$*"
 }
 
-# Runs in a LaunchAgent: drops a remote client after IDLE_DISCONNECT_MINUTES without input, and locks the
-# Mac once the last remote client disconnects.
-# "pmset displaysleepnow" forces the display off even while caffeinate holds a display assertion;
-# the lock itself comes from "Require password: Immediately" in System Settings > Lock Screen.
+# Turns the display off; with "Require password: Immediately" that locks the Mac.
+# Works even while caffeinate holds a display assertion.
+lock_display() {
+  pmset displaysleepnow || true
+}
+
+# The root daemon screensharingd holds every session: restarting it drops all clients (needs root).
+# launchd starts it again on the next connection.
+drop_remote_clients() {
+  launchctl kickstart -k system/com.apple.screensharing
+}
+
+# Runs as a root LaunchDaemon: after IDLE_DISCONNECT_MINUTES without input it drops the remote clients and
+# locks the Mac, and it locks the Mac whenever the last remote client disconnects.
 cmd_watch() {
   require_macos
-  local previous=0 current empty_polls=0 idle dropped=false
+  local previous=0 current empty_polls=0 idle now
+  # Idle time counts from the later of the last input and the start of the session (or of the last drop
+  # attempt): connecting is not input, so a client reaching a Mac nobody has touched gets the full limit,
+  # and a drop that did not work is retried only after another full limit.
+  local idle_since=0
   local idle_limit=$((IDLE_DISCONNECT_MINUTES * 60))
+  log_line "watching Screen Sharing clients (idle limit ${IDLE_DISCONNECT_MINUTES} min, running as $(id -un))"
   while true; do
     current="$(screen_sharing_clients || echo 0)"
+    now="$(date +%s)"
     if [[ "$current" -gt 0 ]]; then
+      [[ "$previous" -gt 0 ]] || idle_since="$now"
       previous="$current"
       empty_polls=0
       if [[ "$idle_limit" -gt 0 ]]; then
         idle="$(hid_idle_seconds || echo 0)"
-        if [[ "${idle:-0}" -ge "$idle_limit" ]]; then
-          if [[ "$dropped" == false ]]; then
-            printf '%s dropping remote client after %ss idle\n' "$(date '+%F %T')" "$idle"
-            drop_remote_clients
+        [[ "${idle:-0}" -le $((now - idle_since)) ]] || idle=$((now - idle_since))
+        if [[ "$idle" -ge "$idle_limit" ]]; then
+          log_line "dropping $current remote client(s) after ${idle}s idle"
+          idle_since="$now"
+          if drop_remote_clients; then
+            lock_display
             sleep 3
-            printf 'clients still connected: %s\n' "$(screen_sharing_clients || echo 0)"
-            dropped=true
+            current="$(screen_sharing_clients || echo 0)"
+            log_line "locked; clients still connected: $current"
+            # Locked already: skip the disconnect lock, unless a client is still on
+            [[ "$current" -gt 0 ]] || previous=0
+          else
+            log_line "could not restart screensharingd (the watcher must run as root)"
           fi
-        else
-          dropped=false
         fi
       fi
     elif [[ "$previous" -gt 0 ]]; then
       empty_polls=$((empty_polls + 1))
       if [[ "$empty_polls" -ge "$AUTOLOCK_GRACE_POLLS" ]]; then
-        pmset displaysleepnow || true
-        printf '%s locked after remote disconnect\n' "$(date '+%F %T')"
+        lock_display
+        log_line "locked after remote disconnect"
         previous=0
         empty_polls=0
-        dropped=false
       fi
     fi
     sleep "$AUTOLOCK_POLL_SECONDS"
@@ -177,41 +196,73 @@ cmd_watch() {
 }
 
 autolock_loaded() {
-  launchctl print "gui/$(id -u)/$AUTOLOCK_LABEL" >/dev/null 2>&1
+  launchctl print "system/$AUTOLOCK_LABEL" >/dev/null 2>&1
+}
+
+# The root copy is stale when this script changed since `autolock on` (for example after a git pull)
+autolock_copy_current() {
+  cmp -s "$(realpath "$0")" "$AUTOLOCK_BIN"
+}
+
+remove_legacy_autolock() {
+  launchctl bootout "gui/$(id -u)/$AUTOLOCK_LABEL" 2>/dev/null || true
+  rm -f "$LEGACY_AUTOLOCK_PLIST"
 }
 
 cmd_autolock_install() {
   require_macos
-  mkdir -p "$STATE_DIR" "$(dirname "$AUTOLOCK_PLIST")"
-  cat >"$AUTOLOCK_PLIST" <<EOF
+  [[ "$IDLE_DISCONNECT_MINUTES" =~ ^[0-9]+$ ]] || die "REMOTE_DESKTOP_IDLE_MINUTES must be a whole number of minutes"
+  info "The watcher runs as root so it can end idle sessions; installing it needs administrator rights."
+  sudo -v
+  remove_legacy_autolock
+
+  sudo install -d -o root -g wheel -m 755 "$(dirname "$AUTOLOCK_BIN")"
+  sudo install -o root -g wheel -m 755 "$(realpath "$0")" "$AUTOLOCK_BIN"
+
+  local plist
+  plist="$(mktemp)"
+  cat >"$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$AUTOLOCK_LABEL</string>
   <key>ProgramArguments</key>
-  <array><string>$(realpath "$0")</string><string>watch</string></array>
+  <array><string>$AUTOLOCK_BIN</string><string>watch</string></array>
   <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <dict>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>REMOTE_DESKTOP_IDLE_MINUTES</key><string>$IDLE_DISCONNECT_MINUTES</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>$STATE_DIR/autolock.log</string>
-  <key>StandardErrorPath</key><string>$STATE_DIR/autolock.log</string>
+  <key>StandardOutPath</key><string>$AUTOLOCK_LOG</string>
+  <key>StandardErrorPath</key><string>$AUTOLOCK_LOG</string>
 </dict>
 </plist>
 EOF
-  launchctl bootout "gui/$(id -u)/$AUTOLOCK_LABEL" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$AUTOLOCK_PLIST"
-  ok "auto-lock on disconnect is on (LaunchAgent $AUTOLOCK_LABEL)"
+  sudo install -o root -g wheel -m 644 "$plist" "$AUTOLOCK_PLIST"
+  rm -f "$plist"
+  sudo launchctl bootout "system/$AUTOLOCK_LABEL" 2>/dev/null || true
+  sudo launchctl bootstrap system "$AUTOLOCK_PLIST"
+  if [[ "$IDLE_DISCONNECT_MINUTES" -gt 0 ]]; then
+    ok "auto-lock is on: idle remote sessions end after $IDLE_DISCONNECT_MINUTES min, and the Mac locks on disconnect"
+  else
+    ok "auto-lock is on: the Mac locks on disconnect (idle disconnect off)"
+  fi
+  info "Log: $AUTOLOCK_LOG"
   if [[ "$(sysadminctl -screenLock status 2>&1)" != *"immediate"* ]]; then
     warn "Lock Screen delay is not 'Immediately': System Settings > Lock Screen > Require password after screen saver begins or display is turned off"
   fi
 }
 
 cmd_autolock_remove() {
-  launchctl bootout "gui/$(id -u)/$AUTOLOCK_LABEL" 2>/dev/null || true
-  rm -f "$AUTOLOCK_PLIST"
-  ok "auto-lock on disconnect is off"
+  remove_legacy_autolock
+  if [[ -f "$AUTOLOCK_PLIST" || -f "$AUTOLOCK_BIN" ]]; then
+    sudo launchctl bootout "system/$AUTOLOCK_LABEL" 2>/dev/null || true
+    sudo rm -f "$AUTOLOCK_PLIST" "$AUTOLOCK_BIN"
+  fi
+  ok "auto-lock is off"
 }
 
 cmd_list() {
@@ -266,9 +317,12 @@ cmd_status() {
     info "on battery now: the AC-only sleep setting does not apply"
   fi
 
-  printf "\n${C_BOLD}Auto-lock on disconnect${C_RESET}\n"
+  printf "\n${C_BOLD}Auto-lock and idle disconnect${C_RESET}\n"
   if autolock_loaded; then
-    ok "watching Screen Sharing clients ($(screen_sharing_clients) connected now)"
+    ok "watching Screen Sharing clients ($(screen_sharing_clients) connected now, log: $AUTOLOCK_LOG)"
+    autolock_copy_current || warn "the running watcher is an older copy of this script (run: remote-desktop autolock on)"
+  elif [[ -f "$LEGACY_AUTOLOCK_PLIST" ]]; then
+    warn "old user watcher installed: it cannot end idle sessions (run: remote-desktop autolock on)"
   else
     warn "not running (run: remote-desktop autolock on)"
   fi
