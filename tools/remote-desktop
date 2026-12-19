@@ -43,7 +43,8 @@ Commands:
   status           Show Tailscale, Screen Sharing and sleep state
   list             List the other Macs on your tailnet
   connect [name] [-u user]  Open Screen Sharing to a Mac on your tailnet (name optional if only one is online;
-                   the login user is remembered in ~/.config/remote-desktop/users)
+                   the login user is remembered in ~/.config/remote-desktop/users). Screen Sharing quits
+                   when that session ends, so a window dropped for idling cannot reconnect by itself
   autolock on|off  Lock this Mac when the last remote Screen Sharing client disconnects, and end remote
                    sessions after 10 min without input (root LaunchDaemon, sudo; `setup` turns it on,
                    `undo` turns it off). Set the limit when turning it on:
@@ -393,6 +394,69 @@ cmd_setup() {
   info "Connect from the other Mac with: remote-desktop connect"
 }
 
+VIEWER_POLL_SECONDS=5
+# How long to wait for the session to come up (login prompt included) before giving up
+VIEWER_CONNECT_TIMEOUT_SECONDS=600
+VIEWER_LOG="$STATE_DIR/viewer.log"
+
+# Established Screen Sharing connections from this Mac to the given IP
+viewer_connections() {
+  netstat -an -p tcp 2>/dev/null |
+    awk -v remote="$1.$SCREEN_SHARING_PORT" '$6 == "ESTABLISHED" && $5 == remote { count++ } END { print count + 0 }'
+}
+
+# Established Screen Sharing connections from this Mac to any Mac
+all_viewer_connections() {
+  netstat -an -p tcp 2>/dev/null |
+    awk -v port="$SCREEN_SHARING_PORT" '$6 == "ESTABLISHED" && $5 ~ ("\\." port "$") { count++ } END { print count + 0 }'
+}
+
+quit_screen_sharing_app() {
+  osascript -e 'tell application "Screen Sharing" to quit' >/dev/null 2>&1 || true
+}
+
+# Started in the background by `connect`: once the session to <ip> is up and then ends (the other Mac dropped an
+# idle session, or the window was closed), quit Screen Sharing so the open window cannot silently reconnect.
+cmd_close_on_drop() {
+  local ip="$1" waited=0 gone_polls=0
+  [[ -n "$ip" ]] || die "Usage: remote-desktop close-on-drop <tailscale-ip>"
+  while [[ "$(viewer_connections "$ip")" -eq 0 ]]; do
+    if [[ "$waited" -ge "$VIEWER_CONNECT_TIMEOUT_SECONDS" ]]; then
+      log_line "$ip: no session after ${waited}s, not watching"
+      return 0
+    fi
+    sleep "$VIEWER_POLL_SECONDS"
+    waited=$((waited + VIEWER_POLL_SECONDS))
+  done
+  log_line "$ip: session up, watching"
+  while true; do
+    sleep "$VIEWER_POLL_SECONDS"
+    if [[ "$(viewer_connections "$ip")" -gt 0 ]]; then
+      gone_polls=0
+      continue
+    fi
+    gone_polls=$((gone_polls + 1))
+    # Two empty polls in a row, so a short network blip does not close the window
+    [[ "$gone_polls" -ge 2 ]] || continue
+    if [[ "$(all_viewer_connections)" -gt 0 ]]; then
+      log_line "$ip: session ended; another Screen Sharing session is open, leaving the app running"
+    else
+      quit_screen_sharing_app
+      log_line "$ip: session ended, quit Screen Sharing"
+    fi
+    return 0
+  done
+}
+
+# One background watcher per Mac: a second `connect` to the same Mac reuses the running one
+start_close_on_drop() {
+  local ip="$1"
+  pgrep -f "remote-desktop close-on-drop $ip\$" >/dev/null 2>&1 && return 0
+  mkdir -p "$STATE_DIR"
+  nohup "$(realpath "$0")" close-on-drop "$ip" >>"$VIEWER_LOG" 2>&1 </dev/null &
+  disown
+}
+
 # Login user remembered for a Mac: ~/.config/remote-desktop/users holds one "tailscale-name=user" per line
 saved_user_for() {
   local file="${XDG_CONFIG_HOME:-$HOME/.config}/remote-desktop/users"
@@ -472,6 +536,8 @@ cmd_connect() {
   ok "Opening Screen Sharing to $match_name ($match_ip)"
   [[ -n "$user" ]] || info "Tip: remote-desktop connect $match_name -u <login user> remembers the user name"
   open "$target"
+  start_close_on_drop "$match_ip"
+  info "Screen Sharing quits when the session ends, so an idle drop cannot silently reconnect."
 }
 
 cmd_undo() {
@@ -510,6 +576,7 @@ case "${1:-}" in
     ;;
   undo) cmd_undo ;;
   watch) cmd_watch ;;
+  close-on-drop) cmd_close_on_drop "${2:-}" ;;
   autolock)
     case "${2:-}" in
       on) cmd_autolock_install ;;
