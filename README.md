@@ -260,7 +260,7 @@ remote-desktop undo          # Turn Screen Sharing off and restore the previous 
 One self-contained bash script (macOS and Linux, bash 3.2+) that cleans what developer machines pile up. It detects what is installed and skips the rest: [Mole](https://github.com/tw93/Mole), Homebrew, npm, pnpm, Yarn, bun, uv, pip, Go, Cargo, Gradle, Xcode, VS Code-style editors, Docker, fnm, rustup and Playwright. When Mole is installed, the caches it already handles are left to `mo clean`.
 
 - **Safe steps** run by default: package caches that refill on their own, and editor extension folders no profile uses.
-- **Aggressive steps** need `--all` or `--only`, show what they would remove and ask first:
+- **Aggressive steps** need `--all` or `--only` and run without asking (preview with `--dry-run`):
   - Docker data (unused anonymous volumes by default; `DOCKER_PRUNE_VOLUMES=all` for named ones too)
   - `node_modules`, `.venv`, `coverage`, `__pycache__` and build caches in projects with no commit or file change for 30 days. Inside a git repo, only folders git ignores
   - Temp files unchanged for 3 days that no running program holds open
@@ -272,7 +272,7 @@ One self-contained bash script (macOS and Linux, bash 3.2+) that cleans what dev
 disk-cleanup --report              # Biggest folders, plus big spots no step deletes (and what to do about them)
 disk-cleanup --dry-run --all       # Everything the steps could free; delete nothing
 disk-cleanup                       # Clean the safe caches
-disk-cleanup --all                 # Also the aggressive steps, asking before each
+disk-cleanup --all                 # Also the aggressive steps, no prompts
 disk-cleanup --only docker,tmp
 disk-cleanup --history             # Past runs: free space, freed, steps
 disk-cleanup --list                # Steps and whether they apply on this machine
@@ -283,7 +283,7 @@ disk-cleanup --init                # Write ~/.config/disk-cleanup/config (projec
 
 ```bash
 # crontab -e: every Monday at 10:00, clean when less than 20 GB is free
-0 10 * * 1 ~/.local/bin/disk-cleanup --if-free-below 20G --yes --all >/dev/null 2>&1
+0 10 * * 1 ~/.local/bin/disk-cleanup --if-free-below 20G --all >/dev/null 2>&1
 ```
 
 Use it without the rest of these dotfiles:

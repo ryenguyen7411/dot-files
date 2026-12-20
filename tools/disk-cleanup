@@ -6,7 +6,7 @@
 #   bash 3.2 or newer, one file
 # - Safe steps (caches that refill on their own) run by default. Aggressive steps (Docker data,
 #   stale node_modules and venvs, old temp files, merged git worktrees, unused Node and Rust
-#   versions, Time Machine local snapshots) need --all or --only, show what they would remove and ask first
+#   versions, Time Machine local snapshots) need --all or --only; nothing asks for confirmation
 # - --dry-run shows what every step would remove and deletes nothing; --report shows where the space goes
 # - Every run is logged to ~/.local/state/disk-cleanup/history.tsv (--history); --json for scripts
 # - Settings: ~/.config/disk-cleanup/config (`disk-cleanup --init` writes a commented one)
@@ -15,7 +15,7 @@
 
 set -o pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   C_RESET=$'\033[0m'
@@ -48,7 +48,6 @@ REPO_SEARCH_DEPTH=5
 
 DRY_RUN=0
 ALL=0
-YES=0
 VERBOSE=0
 ONLY=""
 CLI_SKIP=""
@@ -366,7 +365,7 @@ editor_extensions_clean() {
 }
 
 #------------------------------------------------------------------------------
-# Built-in steps: aggressive (ask first, need --all or --only)
+# Built-in steps: aggressive (need --all or --only)
 #------------------------------------------------------------------------------
 
 register_step docker aggressive "Docker: stopped containers, unused images, networks, build cache and volumes"
@@ -955,12 +954,11 @@ usage() {
 Usage: disk-cleanup [options]
 
 Frees disk space taken by developer caches, Docker and stale project folders.
-Safe steps run by default; aggressive steps need --all, --only or EXTRA_STEPS and ask first.
+Safe steps run by default; aggressive steps need --all, --only or EXTRA_STEPS. Nothing asks first.
 
 Options:
   -n, --dry-run          Show what each step would remove; delete nothing
   -a, --all              Also run the aggressive steps
-  -y, --yes              Don't ask before aggressive steps
       --only a,b         Run only these steps (aggressive ones included)
       --skip a,b         Skip these steps
       --root DIR         Project folder to scan (repeatable; replaces PROJECT_ROOTS)
@@ -983,7 +981,7 @@ Examples:
   disk-cleanup --dry-run --all                # everything the steps could free
   disk-cleanup                                # clean the safe caches
   disk-cleanup --only docker,worktrees
-  disk-cleanup --if-free-below 20G --yes      # for cron or launchd: only when space is low
+  disk-cleanup --if-free-below 20G --all      # for cron or launchd: only when space is low
 EOF
 }
 
@@ -1041,18 +1039,6 @@ cmd_list() {
   printf '\n%s"off" steps run with --all or --only; "via mole" steps are left to mo clean.%s\n' "$C_COMMENT" "$C_RESET"
 }
 
-confirm() {
-  local answer
-  [[ "$YES" == 1 ]] && return 0
-  if [[ "$JSON" == 1 || ! -t 0 ]]; then
-    warn "skipped: nobody to ask (use --yes)"
-    return 1
-  fi
-  printf '  %s?%s %s [y/N] ' "$C_BLUE" "$C_RESET" "$1"
-  read -r answer
-  [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]]
-}
-
 # json_step NAME TIER STATUS [ESTIMATE_KB]
 json_step() {
   JSON_STEPS="$JSON_STEPS${JSON_STEPS:+,}$(printf '{"name":"%s","tier":"%s","status":"%s","estimate_kb":%s}' "$1" "$2" "$3" "${4:-0}")"
@@ -1106,16 +1092,6 @@ run_steps() {
       continue
     fi
 
-    if [[ "$tier" == aggressive ]]; then
-      DRY_RUN=1
-      step_defines "$name" preview && "${name}_preview"
-      "${name}_clean"
-      DRY_RUN=0
-      if ! confirm "Run $name?"; then
-        json_step "$name" "$tier" declined $((ESTIMATE_KB - step_start))
-        continue
-      fi
-    fi
     if "${name}_clean"; then
       ok "$name done"
       json_step "$name" "$tier" ran $((ESTIMATE_KB - step_start))
@@ -1152,7 +1128,7 @@ main() {
     case "$1" in
       -n | --dry-run) DRY_RUN=1 ;;
       -a | --all) ALL=1 ;;
-      -y | --yes) YES=1 ;;
+      -y | --yes) ;; # kept so older cron/launchd lines still work; nothing asks anymore
       -v | --verbose) VERBOSE=1 ;;
       -l | --list) action=list ;;
       -r | --report) action=report ;;
