@@ -5,6 +5,7 @@ local picker_presets = require 'lib.picker_presets'
 local M = {}
 
 M.files_picker = picker_presets.snacks_files
+M.smart_picker = picker_presets.snacks_smart
 M.grep_picker = picker_presets.snacks_grep
 
 M.projects_picker = function()
@@ -213,7 +214,7 @@ return {
         },
       },
       sources = {
-        smart = M.files_picker(),
+        smart = M.smart_picker(),
         files = M.files_picker(),
         grep = M.grep_picker(),
         projects = M.projects_picker(),

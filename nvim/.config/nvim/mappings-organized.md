@@ -19,6 +19,7 @@ A comprehensive guide to all custom key mappings in this Neovim configuration.
 | `<Space>b` | Buffers | List and switch between open buffers |
 | `<Space>j` | Grep | Search text content across project |
 | `<Space>'` | Resume | Resume last picker/search |
+| `<C-x>` (in picker) | Toggle Tests | Show/hide `__tests__` folders in Find Files, Smart Find Files and Grep (hidden by default) |
 | `<Space>l` | Project List | Browse and switch between projects |
 | `<Space>n` | New File | Create new empty buffer |
 | `<Space>w` | Write File | Save current file |
