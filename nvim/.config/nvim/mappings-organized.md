@@ -168,7 +168,7 @@ Active plugin: **neocursor** (Cursor Tab ghost text + next-edit jumps). Requires
 | `<Esc>` | Clear All | Clear highlights and close quickfix |
 | `<C-T>` | Terminal | Toggle terminal (vertical, size 60) |
 | `zp` | Zen Mode | Toggle zen/focus mode |
-| `gb` | Show Path | Show current file path |
+| `gb` | Show Path | Show repo, folder and file:line of the current file |
 | `gT` | Inspect | Inspect element under cursor |
 | `co` / `cp` | Curl | Open/close curl operations |
 | `00` | Clear & Close | Clear file and close window |

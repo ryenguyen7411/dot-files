@@ -19,6 +19,8 @@ M.setup_colorscheme = function()
       hl['LineNr'] = { fg = '#565f89' }
       hl['LineNrAbove'] = { fg = '#565f89' }
       hl['LineNrBelow'] = { fg = '#565f89' }
+
+      hl['SnacksPickerDir'] = { fg = c.fg_dark }
     end,
   }
 

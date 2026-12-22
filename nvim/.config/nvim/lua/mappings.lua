@@ -152,7 +152,21 @@ vim.keymap.set('n', '0\\', close_all_buffers, { silent = true })
 vim.keymap.set('n', '<leader>n', ':enew<CR>', { silent = true })
 vim.keymap.set('n', 'gT', ':Inspect<CR>', { silent = true })
 vim.keymap.set('n', '<Esc>', ':nohl<CR>:ccl<CR><C-l>:echo<CR>', { silent = true })
-vim.keymap.set('n', 'gb', "<cmd>echo expand('%:p')<CR>", { silent = true })
+-- Folder and file on their own lines, repo as the title: notifications cut long lines from the right
+vim.keymap.set('n', 'gb', function()
+  local path = vim.api.nvim_buf_get_name(0)
+  if path == '' or vim.bo.buftype ~= '' then
+    return Snacks.notify.warn 'No file in this buffer'
+  end
+  local root = vim.fs.root(0, '.git')
+  local shown = root and vim.fs.relpath(root, path) or vim.fn.fnamemodify(path, ':~')
+  local file = vim.fs.basename(shown) .. ':' .. vim.fn.line '.'
+  local dir = vim.fs.dirname(shown)
+  Snacks.notify(dir == '.' and file or dir .. '/\n' .. file, {
+    id = 'current_file_path',
+    title = root and vim.fs.basename(root) or 'File',
+  })
+end, { silent = true, desc = 'Show current file path' })
 vim.keymap.set('n', '00', 'ggdG:w<CR><C-w>q', { silent = true, noremap = true })
 
 -- ============================================================================

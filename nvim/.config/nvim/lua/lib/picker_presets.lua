@@ -3,7 +3,7 @@ local M = {}
 
 M.vscode_chrome = function()
   return {
-    layout = { preset = 'vscode' },
+    layout = { preset = 'vscode', layout = { width = 0.5 } },
     win = {
       input = {
         keys = {
@@ -40,8 +40,21 @@ local function tests_toggle()
   }
 end
 
+-- Leave `src/components/` out of the displayed path: it is on nearly every row. Only below the
+-- picker's cwd, and on a copy of the item, so opening the file still uses the real path.
+local function short_path(item, picker)
+  local cwd = picker:cwd() .. '/'
+  local path = Snacks.picker.util.path(item)
+  if path and vim.startswith(path, cwd) then
+    local shown = ('/' .. path:sub(#cwd + 1)):gsub('/src/components/', '/', 1)
+    item = setmetatable({ _path = cwd .. shown:sub(2) }, { __index = item })
+  end
+  return Snacks.picker.format.file(item, picker)
+end
+
 M.snacks_files = function()
   return vim.tbl_deep_extend('force', M.vscode_chrome(), tests_toggle(), {
+    format = short_path,
     hidden = true,
     ignored = true,
     args = {
@@ -57,7 +70,6 @@ M.snacks_files = function()
     formatters = {
       file = {
         filename_first = true,
-        truncate = 100,
       },
     },
   })
@@ -77,6 +89,7 @@ end
 
 M.snacks_grep = function()
   return vim.tbl_deep_extend('force', M.vscode_chrome(), tests_toggle(), {
+    format = short_path,
     hidden = true,
     ignored = true,
     args = {
@@ -92,7 +105,7 @@ M.snacks_grep = function()
     formatters = {
       file = {
         filename_first = true,
-        truncate = 40,
+        min_width = 50, -- keep the path readable, cut the matched line instead
       },
     },
   })
@@ -103,7 +116,6 @@ M.fff_files = function()
     formatters = {
       file = {
         filename_first = true,
-        truncate = 100,
       },
     },
   })
@@ -114,7 +126,6 @@ M.fff_grep = function()
     formatters = {
       file = {
         filename_first = true,
-        truncate = 40,
       },
     },
   })
